@@ -24,7 +24,8 @@ from shared.contracts.vocab import StoryRole as R
 # not motion; reflective formats (wedding, travel, montage) end calm on purpose.
 TALKING_HEAD = PatternValidation(low_energy_threshold=2.0, max_low_energy_run=8, min_act_energy_delta=0.0,
                                  hold_tolerance=4.0, spike_scale=1.0)
-REFLECTIVE = PatternValidation(low_energy_threshold=3.0, max_low_energy_run=4, min_act_energy_delta=0.3)
+REFLECTIVE = PatternValidation(low_energy_threshold=3.0, max_low_energy_run=4, min_act_energy_delta=0.3,
+                               spike_scale=1.2)
 
 
 def _act(act_id, name, purpose, energy, direction, roles, share, emotions=()):
@@ -218,7 +219,7 @@ PATTERNS: tuple[StoryPattern, ...] = (
             _act("crescendo", "Crescendo", "The strongest images at the music's peak", (7, 10), "rise",
                  [R.PEAK, R.INTENSITY, R.HERO], 0.3, [E.DRAMATIC, E.INSPIRING]),
             _act("resolve", "Resolve", "Let it breathe; final image", (3, 6), "fall",
-                 [R.PAYOFF, R.ESTABLISHING], 0.2, [E.EMOTIONAL, E.CALM]),
+                 [R.PAYOFF, R.DETAIL], 0.2, [E.EMOTIONAL, E.CALM]),
         ),
         required_emotions=(E.DRAMATIC,), pacing_curve=(1.5, 1.1, 0.7, 1.5), hero_moment_position=0.75,
         validation=REFLECTIVE,

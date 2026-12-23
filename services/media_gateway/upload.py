@@ -30,6 +30,7 @@ from services.media_gateway.validation import (
     ValidationCode,
     ValidationIssue,
     check_extension,
+    check_magic_bytes,
     check_size,
     resolution_class_for,
     sanitize_filename,
@@ -117,6 +118,15 @@ class MediaGateway:
                 issue = check_size(stored.size_bytes, self.limits)
                 if issue:
                     self._reject([issue])
+
+                magic_issue = check_magic_bytes(
+                    stored.path,
+                    safe_name,
+                    self.limits,
+                    allowed_root=self.storage.uploads,
+                )
+                if magic_issue:
+                    self._reject([magic_issue])
 
                 duplicate = await dedupe(stored.sha256) if dedupe else None
                 if duplicate is not None:

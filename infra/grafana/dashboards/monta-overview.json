@@ -1,0 +1,212 @@
+{
+  "uid": "monta-overview",
+  "title": "MONTA — Production Overview",
+  "description": "Operational overview for MONTA API latency, FFmpeg render duration, Story Judge / Critic scores, job queue depth, and intelligence cache hit rate.",
+  "tags": ["monta", "production", "video-pipeline"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "API & Pipeline Stage Latency (P50 / P95)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "drawStyle": "line", "lineWidth": 2 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "P95 {{stage}}",
+          "expr": "histogram_quantile(0.95, sum(rate(monta_stage_duration_seconds_bucket[5m])) by (le, stage))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "P50 {{stage}}",
+          "expr": "histogram_quantile(0.50, sum(rate(monta_stage_duration_seconds_bucket[5m])) by (le, stage))"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "FFmpeg Render Duration (P50 / P95)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": { "drawStyle": "line", "lineWidth": 2 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "FFmpeg P95",
+          "expr": "histogram_quantile(0.95, sum(rate(monta_media_tool_seconds_bucket{tool=\"ffmpeg\"}[10m])) by (le))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "FFmpeg P50",
+          "expr": "histogram_quantile(0.50, sum(rate(monta_media_tool_seconds_bucket{tool=\"ffmpeg\"}[10m])) by (le))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Golden / Critic & Story Judge Scores",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "max": 10,
+          "custom": { "drawStyle": "line", "lineWidth": 2 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Judge Score P50 ({{judge}})",
+          "expr": "histogram_quantile(0.50, sum(rate(monta_story_judge_score_bucket[15m])) by (le, judge))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Judge Score P10 ({{judge}})",
+          "expr": "histogram_quantile(0.10, sum(rate(monta_story_judge_score_bucket[15m])) by (le, judge))"
+        },
+        {
+          "refId": "C",
+          "legendFormat": "Critic Retries/min ({{result}})",
+          "expr": "sum(rate(monta_story_retry_total[5m])) by (result) * 60"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Queue Depth & Job Throughput",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "lineWidth": 2 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Estimated Queue Backlog (15m)",
+          "expr": "clamp_min(sum(increase(monta_jobs_submitted_total{outcome=\"accepted\"}[15m])) - sum(increase(monta_job_state_total{state=~\"succeeded|failed|cancelled\"}[15m])), 0)"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Jobs {{state}}/min",
+          "expr": "sum(rate(monta_job_state_total[5m])) by (state) * 60"
+        },
+        {
+          "refId": "C",
+          "legendFormat": "Active WS Connections",
+          "expr": "monta_ws_connections"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Clip Intelligence Cache Hit Rate",
+      "gridPos": { "h": 6, "w": 8, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 0.4 },
+              { "color": "green", "value": 0.7 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Cache Hit Rate",
+          "expr": "sum(rate(monta_intel_cache_total{result=\"hit\"}[15m])) / clamp_min(sum(rate(monta_intel_cache_total[15m])), 0.001)"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Pipeline Error Rate (5m)",
+      "gridPos": { "h": 6, "w": 8, "x": 8, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0,
+          "max": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 0.02 },
+              { "color": "red", "value": 0.05 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Error Rate",
+          "expr": "sum(rate(monta_requests_total{outcome=\"error\"}[5m])) / clamp_min(sum(rate(monta_requests_total[5m])), 0.001)"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Open Provider Circuit Breakers",
+      "gridPos": { "h": 6, "w": 8, "x": 16, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "Open Circuits",
+          "expr": "sum(monta_circuit_open)"
+        }
+      ]
+    }
+  ]
+}

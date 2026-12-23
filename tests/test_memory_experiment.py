@@ -45,8 +45,7 @@ async def test_foreign_successes_are_anonymized():
                                pattern_ids=DEFAULT_LIBRARY.ids)
     pack = await composer.compose(project_id="p", user_id="me", intent=LexicalIntentExtractor().extract("gym workout"),
                                   clips=[metadata_for(c) for c in gym_clips()])
-    assert pack.previous_successful_projects
-    assert all(r.user_id == "anonymous" and not r.project_id.startswith("p") for r in pack.previous_successful_projects)
+    assert pack.previous_successful_projects == ()
 
 
 def test_online_analysis_decisions():

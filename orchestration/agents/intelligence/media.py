@@ -43,6 +43,18 @@ from shared.providers.base import ImagePart
 FINGERPRINT_CHUNK = 1 << 20
 MAX_PIXELS = 7680 * 4320
 PROTOCOL_ARGS = ["-protocol_whitelist", "file,pipe"]
+_FORBIDDEN_PREFIXES = ("-", "concat:", "subfile:", "pipe:", "data:", "fd:")
+
+
+def parse_allowed_roots(roots: tuple[str | Path, ...] = ()) -> tuple[Path, ...]:
+    """Resolve explicit allowed roots or fall back to ``MONTA_ALLOWED_MEDIA_ROOTS``."""
+    if roots:
+        return tuple(Path(r).resolve() for r in roots)
+    raw = os.getenv("MONTA_ALLOWED_MEDIA_ROOTS", "").strip()
+    if not raw:
+        return ()
+    parts = [p.strip() for p in re.split(r"[,:]", raw) if p.strip()]
+    return tuple(Path(p).resolve() for p in parts)
 
 
 class MediaToolError(MontaError):
@@ -143,7 +155,7 @@ def display_size(meta: TechnicalMetadata, width: int) -> tuple[int, int]:
 
 def check_input_path(path: str, allowed_roots: tuple[Path, ...]) -> Path:
     """Reject URLs, symlinks, non-regular files and paths outside ``allowed_roots``."""
-    if "://" in path or path.startswith(("-", "concat:", "subfile:", "pipe:")):
+    if not path or "\x00" in path or "://" in path or path.startswith(_FORBIDDEN_PREFIXES):
         raise MediaToolError(f"refusing non-file media input '{path[:80]}'")
     p = Path(path)
     try:
@@ -154,7 +166,7 @@ def check_input_path(path: str, allowed_roots: tuple[Path, ...]) -> Path:
         raise MediaToolError(f"refusing symlinked media input: {path}")
     if not stat.S_ISREG(st.st_mode):
         raise MediaToolError(f"not a regular file: {path}")
-    resolved = p.resolve()
+    resolved = p.resolve(strict=True)
     if allowed_roots and not any(resolved.is_relative_to(r) for r in allowed_roots):
         raise MediaToolError(f"media input outside allowed storage roots: {path}")
     return resolved
@@ -167,9 +179,15 @@ class FFmpegMediaBackend:
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self.timeout_s = timeout_s
-        self.allowed_roots = tuple(Path(r).resolve() for r in allowed_roots)
+        self.allowed_roots = parse_allowed_roots(allowed_roots)
         self.max_duration_s = max_duration_s
         self._kf_sem = asyncio.Semaphore(keyframe_concurrency)
+
+    def _check_duration(self, meta: TechnicalMetadata) -> None:
+        if meta.duration_s <= 0 or meta.duration_s > self.max_duration_s:
+            raise MediaToolError(
+                f"{meta.clip_id}: duration {meta.duration_s:.1f}s exceeds limit {self.max_duration_s:.1f}s"
+            )
 
     async def _run(self, cmd: list[str]) -> bytes:
         """Run a media tool in its own process group; the group dies on timeout *or* cancellation."""
@@ -267,6 +285,7 @@ class FFmpegMediaBackend:
         if (meta.rotation != 0 or meta.width >= meta.height or start_s < 0
                 or end_s <= start_s or end_s > meta.duration_s):
             return None
+        self._check_duration(meta)
         path = check_input_path(meta.path, self.allowed_roots)
         samples = [start_s + (end_s - start_s) * part for part in (0.2, 0.5, 0.8)]
         found: list[tuple[int, int, int, int]] = []
@@ -308,6 +327,7 @@ class FFmpegMediaBackend:
         return None
 
     async def sample_luma(self, meta: TechnicalMetadata, *, max_frames: int = 240, width: int = 320) -> tuple[np.ndarray, float]:
+        self._check_duration(meta)
         path = check_input_path(meta.path, self.allowed_roots)
         fps = min(4.0, max_frames / meta.duration_s)
         w, h = display_size(meta, width)
@@ -334,6 +354,7 @@ class FFmpegMediaBackend:
         return ImagePart(data=out, mime_type="image/jpeg")
 
     async def keyframes(self, meta: TechnicalMetadata, times_s: list[float], *, width: int = 512) -> list[ImagePart]:
+        self._check_duration(meta)
         path = check_input_path(meta.path, self.allowed_roots)
         return list(await asyncio.gather(*(self._keyframe(meta, path, t, width) for t in times_s)))
 

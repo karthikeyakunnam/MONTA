@@ -12,9 +12,10 @@ import re
 import signal
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
-from services.edit_executor.compiler import FFmpegCommand
+from services.edit_executor.compiler import FFmpegCommand, _parse_allowed_roots, validate_media_path
+from shared.constants import MAX_CLIP_DURATION_SECONDS
 from shared.exceptions import MontaError
 from shared.observability import catalog as m
 from shared.observability.tracing import span
@@ -39,6 +40,11 @@ class FFmpegCancelledError(MontaError):
     pass
 
 
+class FFmpegSecurityError(MontaError, ValueError):
+    """Raised when an FFmpegCommand violates protocol, media root, or duration policy."""
+    pass
+
+
 async def terminate_process_group(proc: asyncio.subprocess.Process, grace_s: float = 2.0) -> None:
     """Terminates the whole process group with SIGTERM escalating to SIGKILL."""
     if proc.returncode is not None:
@@ -60,8 +66,53 @@ async def terminate_process_group(proc: asyncio.subprocess.Process, grace_s: flo
 class FFmpegExecutor:
     """Executes FFmpeg commands with strict lifecycle controls and progress tracking."""
 
-    def __init__(self, timeout_s: float = 300.0):
+    def __init__(
+        self,
+        timeout_s: float = 300.0,
+        allowed_media_roots: Optional[Sequence[str | Path]] = None,
+        max_duration_s: float = MAX_CLIP_DURATION_SECONDS,
+    ):
         self.timeout_s = timeout_s
+        self.allowed_media_roots = _parse_allowed_roots(allowed_media_roots)
+        self.max_duration_s = max_duration_s
+
+    def validate_command(self, command: FFmpegCommand) -> None:
+        """Enforce protocol whitelist, symlink/root sandboxing, and max duration before spawn."""
+        if self.max_duration_s > 0 and command.expected_duration_s > self.max_duration_s:
+            raise FFmpegSecurityError(
+                f"Expected render duration {command.expected_duration_s:.2f}s exceeds limit {self.max_duration_s:.2f}s"
+            )
+
+        argv = command.argv
+        # Verify every -i input is guarded by -protocol_whitelist file,pipe
+        has_whitelist = False
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok == "-protocol_whitelist" and i + 1 < len(argv):
+                if argv[i + 1] != "file,pipe":
+                    raise FFmpegSecurityError(f"Disallowed -protocol_whitelist value: '{argv[i + 1]}'")
+                has_whitelist = True
+                i += 2
+                continue
+            if tok == "-i":
+                if not has_whitelist:
+                    raise FFmpegSecurityError("FFmpeg input '-i' is missing '-protocol_whitelist file,pipe'")
+                has_whitelist = False
+                if i + 1 < len(argv):
+                    try:
+                        validate_media_path(argv[i + 1], self.allowed_media_roots)
+                    except ValueError as exc:
+                        raise FFmpegSecurityError(str(exc)) from exc
+                i += 2
+                continue
+            i += 1
+
+        for inp in command.input_files:
+            try:
+                validate_media_path(inp, self.allowed_media_roots)
+            except ValueError as exc:
+                raise FFmpegSecurityError(str(exc)) from exc
 
     async def execute(
         self,
@@ -73,6 +124,7 @@ class FFmpegExecutor:
         Returns total execution time in seconds.
         Calls on_progress(percent: float, elapsed_s: float) if provided.
         """
+        self.validate_command(command)
         argv = command.to_list()
         out_path = Path(command.output_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

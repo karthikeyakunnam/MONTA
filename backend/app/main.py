@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse
 from app.api.v1.router import api_router
 from app.api.websockets import progress as progress_ws
 from app.config import settings
+from app.core.security import security_middleware
 from app.db.session import dispose_engine, get_engine
 from app.dependencies import get_gateway, get_progress_bus, get_queue, get_storage
 from shared.exceptions import MontaError
@@ -73,10 +74,16 @@ app.add_middleware(
 
 
 @app.middleware("http")
+async def enforce_security(request: Request, call_next):
+    """Opt-in API key / Bearer JWT authentication and per-user sliding-window rate limiting."""
+    return await security_middleware(request, call_next)
+
+
+@app.middleware("http")
 async def correlate(request: Request, call_next):
     """Bind one trace per request; echo the request id so clients can quote it in bug reports."""
     incoming = request.headers.get("x-request-id")
-    user = request.headers.get("x-monta-user") or settings.DEFAULT_USER_ID
+    user = getattr(request.state, "user_id", None) or request.headers.get("x-monta-user") or settings.DEFAULT_USER_ID
     with new_trace(request_id=incoming, user_id=user), span("http.request", method=request.method,
                                                             path=request.url.path) as sp:
         started = time.perf_counter()

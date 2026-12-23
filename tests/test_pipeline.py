@@ -231,7 +231,25 @@ async def test_duplicate_clip_ids_rejected():
         await build(SyntheticMediaBackend({})).probe(sources(["a", "a"]))
 
 
-async def test_master_graph_retries_never_reduce_story_quality():
+async def test_master_graph_retries_never_reduce_story_quality(monkeypatch):
+    from orchestration.agents.critic.evaluator import CriticEvaluator
+
+    async def _force_retry(self, edit_result):
+        return {
+            "overall_score": 4.0,
+            "scores": {
+                "story_quality": 4.0,
+                "pacing": 4.0,
+                "music_sync": 4.0,
+                "caption_timing": 4.0,
+                "visual_consistency": 4.0,
+            },
+            "feedback": ["forced low score to exercise retry loop"],
+            "should_retry": True,
+        }
+
+    monkeypatch.setattr(CriticEvaluator, "evaluate", _force_retry)
+
     media = SyntheticMediaBackend({cid: prof for cid, (prof, _) in GYM.items()})
     pipeline = build(media)
     direct = await pipeline.run(project_id="p1", user_id="u1", prompt=NIKE, clips=sources(GYM))
@@ -244,7 +262,7 @@ async def test_master_graph_retries_never_reduce_story_quality():
     final_judgement = StoryJudgement.model_validate(state["story_judgement"])
     attempts = [StoryAttempt.model_validate(a) for a in state["story_attempts"]]
 
-    # Layer 12 is a stub (critic_score 0) so every retry runs — the worst case for this bug.
+    # Critic forced below threshold so every retry runs — the worst case for this bug.
     assert state["retry_count"] == 3 and len(attempts) == 4
     assert all(final_judgement.rank_key >= a.judgement.rank_key for a in attempts), "final story must be the best seen"
     initial = attempts[0]

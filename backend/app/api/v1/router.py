@@ -2,11 +2,12 @@
 
 from fastapi import APIRouter
 
-from app.api.v1 import audio, export, feedback, health, metrics, models, projects, prompts, render, timeline, upload
+from app.api.v1 import audio, auth, export, feedback, health, metrics, models, projects, prompts, render, timeline, upload
 
 api_router = APIRouter()
 
 api_router.include_router(health.router, prefix="/health", tags=["observability"])
+api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(upload.router, prefix="/upload", tags=["upload"])
 api_router.include_router(projects.router, prefix="/projects", tags=["projects"])
 api_router.include_router(prompts.router, prefix="/prompts", tags=["prompts"])

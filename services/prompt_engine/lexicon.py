@@ -126,6 +126,7 @@ _TABLES: list[dict[str, list[Signal]]] = [
     _many(PACE, "slow", {
         "slow": 1.0, "slowly": 1.0, "slow mo": 0.8, "slowmo": 0.8, "slow motion": 0.8, "take its time": 1.0,
         "breathe": 0.5, "calm": 0.4, "chill": 0.3, "gentle": 0.3, "relaxing": 0.3,
+        "soft": 0.35, "soft piano": 0.6, "emotional piano": 0.5, "romantic": 0.35,
     }),
     _many(PACE, "medium", {"medium pace": 1.2, "balanced": 0.7, "moderate": 0.9, "steady": 0.8, "normal pace": 1.0}),
     _many(PACE, "fast", {
@@ -204,9 +205,9 @@ REFERENCES: dict[str, list[Signal]] = {
                 (CAPTION, "David Goggins", 1.5), (GENRE, "fitness", 0.5), (COLOR, "dark", 0.4)],
     "david goggins": [(REFERENCE, "goggins", 1.4), (EMOTION, "motivational", 1.0), (EMOTION, "aggressive", 0.6),
                       (CAPTION, "David Goggins", 1.6), (GENRE, "fitness", 0.5)],
-    "movie trailer": [(REFERENCE, "movie trailer", 1.4), (GENRE, "cinematic", 0.8), (EMOTION, "dramatic", 1.0),
+    "movie trailer": [(REFERENCE, "movie trailer", 1.4), (GENRE, "cinematic", 1.1), (EMOTION, "dramatic", 1.0),
                       (MUSIC, "cinematic trailer", 1.3), (PACE, "fast", 0.4)],
-    "trailer": [(REFERENCE, "movie trailer", 1.0), (GENRE, "cinematic", 0.6), (EMOTION, "dramatic", 0.8),
+    "trailer": [(REFERENCE, "movie trailer", 1.0), (GENRE, "cinematic", 0.9), (EMOTION, "dramatic", 0.8),
                 (MUSIC, "cinematic trailer", 1.0)],
     "netflix": [(REFERENCE, "netflix documentary", 1.0), (GENRE, "documentary", 0.9), (EMOTION, "dramatic", 0.5),
                 (CAPTION, "Cinematic Documentary", 1.2)],
@@ -317,3 +318,279 @@ def vocabulary() -> set[str]:
         vocab.update(phrase.split())
     vocab.update(SECTION_WORDS, INTENSIFIERS, NEGATORS)
     return {w for w in vocab if w.isalpha()}
+
+
+# ---------------- multilingual (Indian languages) ----------------
+
+# Unicode script ranges -> ISO 639-1 language code
+INDIC_SCRIPT_RANGES: tuple[tuple[int, int, str], ...] = (
+    (0x0900, 0x097F, "hi"),  # Devanagari (Hindi / Marathi)
+    (0x0980, 0x09FF, "bn"),  # Bengali
+    (0x0A00, 0x0A7F, "pa"),  # Gurmukhi (Punjabi)
+    (0x0A80, 0x0AFF, "gu"),  # Gujarati
+    (0x0B80, 0x0BFF, "ta"),  # Tamil
+    (0x0C00, 0x0C7F, "te"),  # Telugu
+    (0x0C80, 0x0CFF, "kn"),  # Kannada
+    (0x0D00, 0x0D7F, "ml"),  # Malayalam
+)
+
+# Marathi-specific Devanagari words to disambiguate Marathi from Hindi
+MARATHI_SCRIPT_MARKERS: frozenset[str] = frozenset({
+    "लग्न", "हळू", "हळूवार", "वेगवान", "जलद", "प्रवास", "भावनिक",
+    "आठवणी", "खूप", "नाही", "सुरुवात", "शेवट", "कडक", "झक्कास", "रंगीबेरंगी",
+})
+
+# Native Indian scripts + Romanized Indian cues -> normalized English editing cues.
+# Carefully curated to avoid colliding with ordinary English words in existing prompts.
+INDIC_TRANSLATIONS: dict[str, str] = {
+    # --- Wedding ---
+    "शादी": "wedding", "विवाह": "wedding", "दुल्हन": "bride", "दूल्हा": "groom",
+    "संगीत": "wedding", "मेहंदी": "wedding", "बारात": "wedding",
+    "shaadi": "wedding", "shadi": "wedding", "vivah": "wedding",
+    "dulhan": "bride", "dulha": "groom", "baraat": "wedding", "sangeet": "wedding", "mehendi": "wedding",
+    "పెళ్లి": "wedding", "పెళ్ళి": "wedding", "వివాహం": "wedding", "కళ్యాణం": "wedding",
+    "pelli": "wedding", "pelliki": "wedding", "vivaham": "wedding",
+    "கல்யாணம்": "wedding", "திருமணம்": "wedding", "kalyanam": "wedding", "thirumanam": "wedding",
+    "ಮದುವೆ": "wedding", "maduve": "wedding",
+    "കല്യാണം": "wedding", "വിവാഹം": "wedding",
+    "लग्न": "wedding", "lagna": "wedding",
+    "বিয়ে": "wedding", "বিবাহ": "wedding", "biye": "wedding", "bibaho": "wedding",
+    "લગ્ન": "wedding", "lagan": "wedding",
+    "ਵਿਆਹ": "wedding", "viyah": "wedding", "vyah": "wedding",
+
+    # --- Pace: Slow ---
+    "धीरे": "slow", "धीमा": "slow", "धीमे": "slow",
+    "dheere": "slow", "dhire": "slow", "dheema": "slow", "dhime": "slow",
+    "మెల్లగా": "slow", "నెమ్మదిగా": "slow", "mellaga": "slow", "melaga": "slow", "nemmadiga": "slow",
+    "மெதுவாக": "slow", "methuva": "slow", "medhuva": "slow", "medhuvaga": "slow",
+    "ನಿಧಾನ": "slow", "ನಿಧಾನವಾಗಿ": "slow", "nidhana": "slow", "nidhanavagi": "slow",
+    "പതുക്കെ": "slow", "pathukke": "slow", "savadhanam": "slow",
+    "हळू": "slow", "हळूवार": "slow", "halu": "slow", "haluwar": "slow",
+    "ধীরে": "slow", "আস্তে": "slow", "aste": "slow",
+    "ધીમે": "slow", "ધીરે": "slow",
+    "ਹੌਲੀ": "slow", "hauli": "slow",
+
+    # --- Pace: Fast ---
+    "तेज़": "fast", "तेज": "fast", "जल्दी": "fast", "फटाफट": "fast",
+    "tez": "fast", "tej": "fast", "jaldi": "fast", "fatafat": "fast", "jhatpat": "fast",
+    "వేగంగా": "fast", "వేగం": "fast", "తొందరగా": "fast",
+    "veganga": "fast", "vega": "fast", "vegam": "fast", "tondaraga": "fast",
+    "வேகமாக": "fast", "வேகம்": "fast", "vegama": "fast", "vegamaga": "fast",
+    "ವೇಗವಾಗಿ": "fast", "ವೇಗ": "fast", "vegavagi": "fast",
+    "വേഗത്തിൽ": "fast", "വേഗം": "fast", "vegathil": "fast",
+    "वेगवान": "fast", "जलद": "fast", "vegvan": "fast", "jalad": "fast",
+    "দ্রুত": "fast", "তাড়াতাড়ি": "fast", "druto": "fast", "taratari": "fast",
+    "ઝડપી": "fast", "ઝડપથી": "fast", "zadap": "fast", "jhadpi": "fast", "zadapthi": "fast",
+    "ਤੇਜ਼": "fast", "ਤੇਜ": "fast",
+
+    # --- Emotion: Emotional ---
+    "भावुक": "emotional", "इमोशनल": "emotional", "उदास": "emotional", "bhavuk": "emotional",
+    "భావోద్వేగ": "emotional", "భావోద్వేగం": "emotional", "ఎమోషనల్": "emotional",
+    "bhavodvega": "emotional", "bhavodvegam": "emotional",
+    "உணர்ச்சி": "emotional", "உணர்ச்சிபூர்வமான": "emotional", "unarchi": "emotional",
+    "ಭಾವನಾತ್ಮಕ": "emotional", "bhavanatmaka": "emotional",
+    "വൈകാരികം": "emotional", "vaikarikam": "emotional",
+    "भावनिक": "emotional", "bhavnik": "emotional",
+    "আবেগপ্রবণ": "emotional", "আবেগী": "emotional", "abegi": "emotional", "abeg": "emotional",
+    "લાગણીશીલ": "emotional", "લાગણી": "emotional", "lagni": "emotional", "lagnishil": "emotional",
+    "ਭਾਵੁਕ": "emotional",
+
+    # --- Emotion: Hype / Mass / Energetic ---
+    "जोश": "hype", "धमाका": "hype", "धमाकेदार": "hype", "मस्त": "hype", "जबरदस्त": "hype",
+    "mass": "hype", "josh": "hype", "dhamaka": "hype", "dhamaaka": "hype", "dhamakedar": "hype",
+    "zabardast": "hype", "mast": "hype", "dhasu": "hype", "kadak": "hype", "pataka": "hype",
+    "మాస్": "hype", "ఊపు": "hype", "జోష్": "hype", "కిరాక్": "hype", "కేక": "hype",
+    "kiraak": "hype", "keka": "hype",
+    "மாஸ்": "hype", "செம": "hype", "வெறித்தனம்": "hype",
+    "sema": "hype", "thalaiva": "hype", "verithanam": "hype",
+    "ಮಾಸ್": "hype", "ಸಖತ್": "hype", "sakath": "hype", "sakkath": "hype",
+    "മാസ്സ്": "hype", "പൊളി": "hype", "കിടിലൻ": "hype", "poli": "hype", "kidilan": "hype",
+    "कडक": "hype", "झक्कास": "hype", "jhakaas": "hype",
+    "দারুণ": "hype", "ফাটাফাটি": "hype", "fatafati": "hype",
+    "ધમાકેદાર": "hype", "જોરદાર": "hype", "jordar": "hype",
+    "ਧਮਾਕੇਦਾਰ": "hype", "ਬੱਲੇ": "hype", "ਜੋਸ਼": "hype", "balle": "hype", "chakde": "hype",
+
+    # --- Emotion: Romantic ---
+    "प्यार": "romantic", "प्रेम": "romantic", "रोमांटिक": "romantic", "इश्क़": "romantic", "मोहब्बत": "romantic",
+    "pyar": "romantic", "pyaar": "romantic", "prem": "romantic", "ishq": "romantic", "mohabbat": "romantic",
+    "ప్రేమ": "romantic", "ప్రేమగా": "romantic", "రొమాంటిక్": "romantic", "prema": "romantic", "premaga": "romantic",
+    "காதல்": "romantic", "ரொமான்டிக்": "romantic", "kadhal": "romantic", "kaadhal": "romantic",
+    "ಪ್ರೀತಿ": "romantic", "ಪ್ರೇಮ": "romantic", "preethi": "romantic", "priti": "romantic",
+    "പ്രണയം": "romantic", "സ്നേഹം": "romantic", "pranayam": "romantic",
+    "ভালোবাসা": "romantic", "প্রেম": "romantic", "bhalobasha": "romantic", "valobasha": "romantic",
+    "પ્રેમ": "romantic", "રોમેન્ટિક": "romantic",
+    "ਪਿਆਰ": "romantic", "ਇਸ਼ਕ": "romantic",
+
+    # --- Emotion: Calm ---
+    "शांत": "calm", "शांति": "calm", "सुकून": "calm",
+    "shant": "calm", "shanti": "calm", "sukoon": "calm",
+    "ప్రశాంతం": "calm", "ప్రశాంతంగా": "calm", "prashantham": "calm", "prashantam": "calm",
+    "அமைதி": "calm", "அமைதியான": "calm", "amaidhi": "calm", "amaithi": "calm",
+    "ಶಾಂತ": "calm", "ಶಾಂತಿಯುತ": "calm", "shanta": "calm",
+    "ശാന്തം": "calm", "shantham": "calm",
+    "শান্ত": "calm", "শান্তি": "calm",
+    "શાંત": "calm", "શાંતિ": "calm",
+    "ਸ਼ਾਂਤ": "calm", "ਸ਼ਾਂਤੀ": "calm",
+
+    # --- Emotion: Joyful / Celebration ---
+    "खुशी": "joyful", "जश्न": "joyful", "मस्ती": "joyful", "उत्सव": "joyful",
+    "khushi": "joyful", "jashn": "joyful", "masti": "joyful", "utsav": "joyful",
+    "సంతోషం": "joyful", "పండగ": "joyful", "santhosham": "joyful", "santosham": "joyful", "pandaga": "joyful",
+    "சந்தோஷம்": "joyful", "மகிழ்ச்சி": "joyful", "திருவிழா": "joyful", "magizhchi": "joyful", "thiruvizha": "joyful",
+    "ಸಂತೋಷ": "joyful", "ಹಬ್ಬ": "joyful", "habba": "joyful",
+    "സന്തോഷം": "joyful", "ആഘോഷം": "joyful", "aghosham": "joyful",
+    "আনন্দ": "joyful", "উৎসব": "joyful", "anondo": "joyful",
+    "ખુશી": "joyful", "આનંદ": "joyful", "ઉત્સવ": "joyful",
+    "ਖੁਸ਼ੀ": "joyful", "ਜਸ਼ਨ": "joyful",
+
+    # --- Emotion: Nostalgic ---
+    "यादें": "nostalgic", "याद": "nostalgic", "पुरानी": "nostalgic",
+    "yaadein": "nostalgic", "yaad": "nostalgic", "purani": "nostalgic",
+    "జ్ఞాపకాలు": "nostalgic", "జ్ఞాపకం": "nostalgic", "gnapakam": "nostalgic", "gnapakalu": "nostalgic",
+    "நினைவுகள்": "nostalgic", "ninaivugal": "nostalgic",
+    "ನೆನಪು": "nostalgic", "ನೆನಪುಗಳು": "nostalgic", "nenapu": "nostalgic", "nenapugalu": "nostalgic",
+    "ഓർമ്മകൾ": "nostalgic", "ormakal": "nostalgic",
+    "आठवणी": "nostalgic", "aathvani": "nostalgic",
+    "স্মৃতি": "nostalgic", "smriti": "nostalgic",
+    "યાદો": "nostalgic", "yaado": "nostalgic",
+    "ਯਾਦਾਂ": "nostalgic", "yaadan": "nostalgic",
+
+    # --- Genre: Travel ---
+    "यात्रा": "travel", "सफर": "travel", "घूमना": "travel", "ट्रिप": "travel",
+    "yatra": "travel", "safar": "travel", "ghumna": "travel",
+    "ప్రయాణం": "travel", "యాత్ర": "travel", "ట్రిప్": "travel", "prayanam": "travel",
+    "பயணம்": "travel", "சுற்றுலா": "travel", "payanam": "travel", "sutrula": "travel",
+    "ಪ್ರವಾಸ": "travel", "ಪಯಣ": "travel", "pravasa": "travel", "payana": "travel",
+    "യാത്ര": "travel", "സഞ്ചാരം": "travel", "yathra": "travel",
+    "प्रवास": "travel", "pravas": "travel",
+    "ভ্রমণ": "travel", "সফর": "travel", "bhromon": "travel",
+    "પ્રવાસ": "travel", "મુસાફરી": "travel", "musafari": "travel",
+    "ਯਾਤਰਾ": "travel", "ਸਫ਼ਰ": "travel", "ਸਫਰ": "travel",
+
+    # --- Genre: Fitness / Gym ---
+    "व्यायाम": "gym", "जिम": "gym", "कसरत": "gym", "वर्कआउट": "gym", "अखाड़ा": "gym",
+    "vyayam": "gym", "kasrat": "gym", "akhada": "gym",
+    "వ్యాయామం": "gym", "జిమ్": "gym", "vyayamam": "gym",
+    "உடற்பயிற்சி": "gym", "ஜிம்": "gym", "udarpayirchi": "gym",
+    "ವ್ಯಾಯಾಮ": "gym", "ಜಿಮ್": "gym",
+    "വ്യായാമം": "gym", "ജിം": "gym",
+    "ব্যায়াম": "gym", "জিম": "gym", "byayam": "gym",
+    "કસરત": "gym", "વ્યાયામ": "gym", "જિમ": "gym",
+    "ਕਸਰਤ": "gym", "ਵਰਜਿਸ਼": "gym", "ਜਿਮ": "gym", "varjish": "gym",
+
+    # --- Genre: Cinematic / Film ---
+    "सिनेमा": "cinematic", "सिनेमैटिक": "cinematic", "फिल्मी": "cinematic", "फ़िल्मी": "cinematic",
+    "సినిమా": "cinematic", "సినిమాటిక్": "cinematic",
+    "சினிமா": "cinematic", "சினிமாடிக்": "cinematic",
+    "ಸಿನಿಮಾ": "cinematic", "സിനിമ": "cinematic", "সিনেমা": "cinematic",
+    "સિનેમા": "cinematic", "ਸਿਨੇਮਾ": "cinematic",
+    "cinema": "cinematic", "filmi": "cinematic", "filmy": "cinematic",
+    "tollywood": "cinematic", "bollywood": "cinematic", "kollywood": "cinematic",
+    "sandalwood": "cinematic", "mollywood": "cinematic",
+
+    # --- Genre: Sports ---
+    "खेल": "sports", "क्रिकेट": "cricket", "khel": "sports",
+    "ఆట": "sports", "క్రీడ": "sports", "క్రికెట్": "cricket", "aata": "sports", "kreeda": "sports",
+    "விளையாட்டு": "sports", "கிரிக்கெட்": "cricket", "vilayattu": "sports",
+    "ಆಟ": "sports", "ಕ್ರೀಡೆ": "sports",
+    "കളി": "sports", "കായികം": "sports", "kali": "sports",
+    "খেলা": "sports", "ক্রিকেট": "cricket", "khela": "sports",
+    "રમત": "sports", "ક્રિકેટ": "cricket", "ramat": "sports",
+    "ਖੇਡ": "sports", "ਕ੍ਰਿਕਟ": "cricket", "khed": "sports",
+
+    # --- Genre: Event / Birthday ---
+    "जन्मदिन": "birthday", "पार्टी": "party", "समारोह": "event", "janamdin": "birthday",
+    "పుట్టినరోజు": "birthday", "పార్టీ": "party", "puttinaroju": "birthday",
+    "பிறந்தநாள்": "birthday", "பார்ட்டி": "party", "pirandhanaal": "birthday",
+    "ಹುಟ್ಟುಹಬ್ಬ": "birthday", "huttuhabba": "birthday",
+    "പിറന്നാൾ": "birthday", "pirannal": "birthday",
+    "জন্মদিন": "birthday", "jonmodin": "birthday",
+    "જન્મદિવસ": "birthday", "janmadivas": "birthday",
+    "ਜਨਮਦਿਨ": "birthday",
+
+    # --- Color / Visual ---
+    "अंधेरा": "dark", "डार्क": "dark", "andhera": "dark",
+    "చీకటి": "dark", "cheekati": "dark",
+    "இருள்": "dark", "irul": "dark",
+    "ಕತ್ತಲೆ": "dark", "kattale": "dark",
+    "रंगीन": "vibrant", "रंगीबेरंगी": "vibrant", "rangin": "vibrant", "rangeen": "vibrant",
+    "రంగురంగుల": "vibrant", "வண்ணமயமான": "vibrant", "ಬಣ್ಣಬಣ್ಣದ": "vibrant",
+    "सुनहरा": "golden", "गोल्डन": "golden", "sunehra": "golden",
+
+    # --- Platform ---
+    "रील": "reel", "रील्स": "reels", "इंस्टाग्राम": "instagram", "इंस्टा": "instagram",
+    "यूट्यूब": "youtube", "शॉर्ट्स": "shorts",
+    "రీల్": "reel", "రీల్స్": "reels", "ఇన్స్టాగ్రామ్": "instagram", "యూట్యూబ్": "youtube", "షార్ట్స్": "shorts",
+    "ரீல்": "reel", "ரீல்ஸ்": "reels", "இன்ஸ்டாகிராம்": "instagram", "யூடியூബ്": "youtube", "ஷார்ட்ஸ்": "shorts",
+    "ರೀಲ್": "reel", "ಯೂಟ್ಯೂಬ್": "youtube",
+    "റീൽ": "reel", "യൂട്യൂബ്": "youtube",
+    "রিল": "reel", "ইউটিউব": "youtube",
+    "રીલ": "reel", "યુટ્યુબ": "youtube",
+    "ਰੀਲ": "reel", "ਯੂਟਿਊਬ": "youtube",
+
+    # --- Structural modifiers (Intensifiers, Negators, Sections) ---
+    "बहुत": "very", "एकदम": "very", "पूरा": "very", "bahut": "very", "bohot": "very", "ekdum": "very",
+    "చాలా": "very", "ఫుల్": "very", "chala": "very", "chaala": "very",
+    "ரொம்ப": "very", "மிக": "very", "romba": "very",
+    "ತುಂಬಾ": "very", "tumba": "very",
+    "വളരെ": "very", "valare": "very",
+    "खूप": "very", "khoob": "very",
+    "খুব": "very", "khub": "very",
+    "ખૂબ": "very", "ਬਹੁਤ": "very",
+    "नहीं": "not", "मत": "not", "बिना": "not", "nahi": "not", "nahin": "not",
+    "వద్దు": "not", "కాదు": "not", "vaddu": "not", "vadu": "not",
+    "வேண்டாம்": "not", "vendam": "not",
+    "ಬೇಡ": "not", "beda": "not",
+    "വേണ്ട": "not", "venda": "not",
+    "नाही": "not", "না": "not", "નહીં": "not", "ਨਹੀਂ": "not",
+    "शुरू": "start", "शुरुआत": "start", "shuru": "start", "shuruat": "start",
+    "మొదట": "start", "modalu": "start", "ஆரம்பம்": "start", "aarambham": "start",
+    "ಮೊದಲು": "start", "തുടക്കം": "start", "सुरुवात": "start", "শুরু": "start", "શરૂઆત": "start", "ਸ਼ੁਰੂ": "start",
+    "आखिर": "end", "अंत": "end", "aakhri": "end", "antim": "end",
+    "చివర": "end", "chivari": "end", "கடைசி": "end", "kadaisi": "end",
+    "ಕೊನೆ": "end", "അവസാനം": "end", "शेवट": "end", "শেষ": "end", "અંત": "end", "ਅੰਤ": "end",
+}
+
+# Distinctive Romanized Indian words -> BCP-47 Latin-script language tag
+INDIC_ROMANIZED_LANG: dict[str, str] = {
+    # Hinglish
+    "shaadi": "hi-Latn", "shadi": "hi-Latn", "dheere": "hi-Latn", "dhire": "hi-Latn",
+    "tez": "hi-Latn", "jaldi": "hi-Latn", "bhavuk": "hi-Latn", "josh": "hi-Latn",
+    "dhamaka": "hi-Latn", "dhamakedar": "hi-Latn", "zabardast": "hi-Latn", "pyar": "hi-Latn",
+    "pyaar": "hi-Latn", "yaadein": "hi-Latn", "khushi": "hi-Latn", "safar": "hi-Latn",
+    "yatra": "hi-Latn", "vyayam": "hi-Latn", "kasrat": "hi-Latn", "bahut": "hi-Latn",
+    "bohot": "hi-Latn", "ekdum": "hi-Latn", "nahi": "hi-Latn", "nahin": "hi-Latn",
+    "shuru": "hi-Latn", "shuruat": "hi-Latn", "bollywood": "hi-Latn",
+    # Tenglish
+    "pelli": "te-Latn", "pelliki": "te-Latn", "mellaga": "te-Latn", "melaga": "te-Latn",
+    "veganga": "te-Latn", "prayanam": "te-Latn", "kiraak": "te-Latn", "keka": "te-Latn",
+    "bhavodvega": "te-Latn", "prashantham": "te-Latn", "santhosham": "te-Latn",
+    "gnapakam": "te-Latn", "chala": "te-Latn", "chaala": "te-Latn", "vaddu": "te-Latn",
+    "vyayamam": "te-Latn", "puttinaroju": "te-Latn", "tollywood": "te-Latn",
+    # Tanglish
+    "kalyanam": "ta-Latn", "thirumanam": "ta-Latn", "methuva": "ta-Latn", "medhuva": "ta-Latn",
+    "vegama": "ta-Latn", "payanam": "ta-Latn", "unarchi": "ta-Latn", "sema": "ta-Latn",
+    "thalaiva": "ta-Latn", "verithanam": "ta-Latn", "kadhal": "ta-Latn", "kaadhal": "ta-Latn",
+    "amaidhi": "ta-Latn", "magizhchi": "ta-Latn", "ninaivugal": "ta-Latn", "romba": "ta-Latn",
+    "vendam": "ta-Latn", "kollywood": "ta-Latn",
+    # Kanglish
+    "maduve": "kn-Latn", "nidhana": "kn-Latn", "vegavagi": "kn-Latn", "pravasa": "kn-Latn",
+    "sakkath": "kn-Latn", "sakath": "kn-Latn", "tumba": "kn-Latn", "beda": "kn-Latn",
+    "nenapu": "kn-Latn", "sandalwood": "kn-Latn",
+    # Manglish
+    "pathukke": "ml-Latn", "vegathil": "ml-Latn", "yathra": "ml-Latn", "pranayam": "ml-Latn",
+    "ormakal": "ml-Latn", "kidilan": "ml-Latn", "poli": "ml-Latn", "valare": "ml-Latn",
+    "venda": "ml-Latn", "mollywood": "ml-Latn",
+    # Marathi
+    "lagna": "mr-Latn", "halu": "mr-Latn", "vegvan": "mr-Latn", "pravas": "mr-Latn",
+    "bhavnik": "mr-Latn", "aathvani": "mr-Latn", "jhakaas": "mr-Latn",
+    # Bengali
+    "biye": "bn-Latn", "druto": "bn-Latn", "bhromon": "bn-Latn", "abegi": "bn-Latn",
+    "bhalobasha": "bn-Latn", "fatafati": "bn-Latn", "khub": "bn-Latn",
+    # Gujarati
+    "zadap": "gu-Latn", "jhadpi": "gu-Latn", "lagni": "gu-Latn", "musafari": "gu-Latn",
+    "jordar": "gu-Latn",
+    # Punjabi
+    "viyah": "pa-Latn", "vyah": "pa-Latn", "hauli": "pa-Latn", "balle": "pa-Latn",
+    "chakde": "pa-Latn", "varjish": "pa-Latn",
+}

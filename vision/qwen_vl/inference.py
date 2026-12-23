@@ -1,10 +1,21 @@
-"""MONTA — Qwen-VL Inference Pipeline."""
+"""MONTA — Qwen-VL Inference Pipeline Wrapper."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from vision.qwen_vl.model import QwenVLModel
 
 
 class QwenVLInference:
-    """Inference pipeline for Qwen-VL."""
+    """Batch inference wrapper delegating to ``QwenVLModel`` / ``shared.local_runtime``."""
 
-    async def run(self, frames: list, prompts: list) -> list:
-        """Run batch inference on multiple frames."""
-        # TODO: Batch processing
-        return []
+    def __init__(self, model: QwenVLModel | None = None):
+        self._model = model or QwenVLModel()
+
+    async def run(self, frames: list[Any], prompts: list[str]) -> list[str]:
+        """Run frame-level vision analysis across paired frames and prompts."""
+        outputs: list[str] = []
+        for frame, prompt in zip(frames, prompts):
+            outputs.append(await self._model.analyze_frame(frame, prompt))
+        return outputs

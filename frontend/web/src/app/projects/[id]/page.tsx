@@ -129,10 +129,15 @@ export default function ProjectPage() {
       const detail = await getProject(projectId);
       setProject(detail);
       setLoadFailure(null);
-      try {
-        setTimeline(await getTimeline(projectId));
-        setTimelineUnavailable(false);
-      } catch {
+      if ((detail.jobs?.length ?? 0) > 0 || (detail.renders?.length ?? 0) > 0) {
+        try {
+          setTimeline(await getTimeline(projectId));
+          setTimelineUnavailable(false);
+        } catch {
+          setTimeline(null);
+          setTimelineUnavailable(true);
+        }
+      } else {
         setTimeline(null);
         setTimelineUnavailable(true);
       }

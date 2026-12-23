@@ -24,7 +24,16 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from services.prompt_engine.lexicon import CLAUSE_BREAKERS, COMMON_WORDS, SLANG, vocabulary
+from services.prompt_engine.lexicon import (
+    CLAUSE_BREAKERS,
+    COMMON_WORDS,
+    INDIC_ROMANIZED_LANG,
+    INDIC_SCRIPT_RANGES,
+    INDIC_TRANSLATIONS,
+    MARATHI_SCRIPT_MARKERS,
+    SLANG,
+    vocabulary,
+)
 from shared.contracts.intent import Correction
 from shared.text import inflection_bases
 
@@ -41,8 +50,54 @@ _PRE_REPLACEMENTS = [
     (re.compile(r"\+"), " and "),
     (re.compile(r"[-_/]+"), " "),
 ]
-_TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?|[.,;:!?\n]")
+# Match ASCII words/numbers, Indic Unicode script words (including matras/combining marks), or punctuation
+_TOKEN = re.compile(r"[a-z0-9]+(?:'[a-z]+)?|[\u0900-\u0D7F]+|[.,;:!?\n।॥]")
 _COMMON_FIXES = {"secounds": "seconds"}
+
+
+def detect_languages(text: str) -> list[str]:
+    """Detect Indian scripts and Romanized Indian languages present in ``text``."""
+    detected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(lang: str) -> None:
+        if lang not in seen:
+            seen.add(lang)
+            detected.append(lang)
+
+    has_devanagari = False
+    for ch in text:
+        cp = ord(ch)
+        if 0x0900 <= cp <= 0x0D7F:
+            for lo, hi, code in INDIC_SCRIPT_RANGES:
+                if lo <= cp <= hi:
+                    if code == "hi":
+                        has_devanagari = True
+                    else:
+                        _add(code)
+                    break
+
+    if has_devanagari:
+        words = set(re.findall(r"[\u0900-\u097F]+", text))
+        if words & MARATHI_SCRIPT_MARKERS:
+            _add("mr")
+        else:
+            _add("hi")
+
+    lower_ascii = re.findall(r"[a-z]+", text.lower())
+    for tok in lower_ascii:
+        lang = INDIC_ROMANIZED_LANG.get(tok)
+        if lang:
+            _add(lang)
+
+    if not detected and any("a" <= ch <= "z" for ch in text.lower()):
+        _add("en")
+    elif detected and any("a" <= ch <= "z" for ch in text.lower()):
+        # Code-mixed prompt (e.g. Hindi + English)
+        if not all(code.endswith("-Latn") for code in detected):
+            _add("en")
+
+    return detected
 
 
 def osa_distance(a: str, b: str, limit: int = 3) -> int:
@@ -85,7 +140,7 @@ def is_english_word(token: str) -> bool:
 def correct_token(token: str) -> str | None:
     """Return a vocabulary correction for ``token`` or None when it should be left alone."""
     vocab = _vocab()
-    if token in vocab or token in COMMON_WORDS or not token.isalpha() or len(token) < 4:
+    if not token.isascii() or token in vocab or token in COMMON_WORDS or not token.isalpha() or len(token) < 4:
         return None
     if token.endswith("s") and token[:-1] in vocab:
         return None
@@ -119,6 +174,7 @@ class NormalizedPrompt:
     corrections: list[Correction] = field(default_factory=list)
     corrected_indices: set[int] = field(default_factory=set)
     truncated: bool = False
+    detected_languages: list[str] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -130,9 +186,10 @@ class NormalizedPrompt:
 
 
 def normalize(raw: str) -> NormalizedPrompt:
-    """Normalize a raw prompt. Never raises on user text."""
+    """Normalize a raw prompt (English and Indian languages). Never raises on user text."""
     truncated = len(raw) > MAX_PROMPT_CHARS
     text = unicodedata.normalize("NFKC", raw[:MAX_PROMPT_CHARS]).lower()
+    detected_languages = detect_languages(text)
     text = text.replace("’", "'").replace("‘", "'")
     for pattern, replacement in _PRE_REPLACEMENTS:
         text = pattern.sub(replacement, text)
@@ -141,9 +198,15 @@ def normalize(raw: str) -> NormalizedPrompt:
     corrected: set[int] = set()
     tokens: list[str] = []
     for raw_tok in _TOKEN.findall(text):
-        if not raw_tok[0].isalnum():
+        if raw_tok in {".", ",", ";", ":", "!", "?", "\n", "।", "॥"} or not (raw_tok[0].isalnum() or ("\u0900" <= raw_tok[0] <= "\u0D7F")):
             if tokens and tokens[-1] != BOUNDARY:
                 tokens.append(BOUNDARY)
+            continue
+        if raw_tok in INDIC_TRANSLATIONS:
+            expansion = INDIC_TRANSLATIONS[raw_tok]
+            if expansion != raw_tok:
+                corrections.append(Correction(original=raw_tok, corrected=expansion or "∅", kind="slang"))
+            tokens.extend(expansion.split())
             continue
         if raw_tok in SLANG:
             expansion = SLANG[raw_tok]
@@ -171,4 +234,11 @@ def normalize(raw: str) -> NormalizedPrompt:
 
     while tokens and tokens[-1] == BOUNDARY:
         tokens.pop()
-    return NormalizedPrompt(raw=raw, tokens=tokens, corrections=corrections, corrected_indices=corrected, truncated=truncated)
+    return NormalizedPrompt(
+        raw=raw,
+        tokens=tokens,
+        corrections=corrections,
+        corrected_indices=corrected,
+        truncated=truncated,
+        detected_languages=detected_languages,
+    )

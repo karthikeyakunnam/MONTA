@@ -1,0 +1,76 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monta-worker
+  namespace: monta
+  labels:
+    app: monta-worker
+    app.kubernetes.io/component: worker
+    app.kubernetes.io/part-of: monta
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: monta-worker
+  template:
+    metadata:
+      labels:
+        app: monta-worker
+        app.kubernetes.io/component: worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+      terminationGracePeriodSeconds: 300
+      containers:
+        - name: worker
+          image: ghcr.io/monta/monta-worker:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: APP_ENV
+              value: "production"
+            - name: DEBUG
+              value: "false"
+            - name: MONTA_ALLOWED_MEDIA_ROOTS
+              value: "/app/storage"
+          envFrom:
+            - configMapRef:
+                name: monta-config
+                optional: true
+            - secretRef:
+                name: monta-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: "1000m"
+              memory: "2Gi"
+            limits:
+              cpu: "4000m"
+              memory: "8Gi"
+          volumeMounts:
+            - name: media-storage
+              mountPath: /app/storage
+      volumes:
+        - name: media-storage
+          persistentVolumeClaim:
+            claimName: monta-media-pvc
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: monta-worker-hpa
+  namespace: monta
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: monta-worker
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

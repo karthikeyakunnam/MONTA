@@ -1,0 +1,171 @@
+name: MONTA CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      rollback:
+        description: "Trigger Kubernetes deployment rollback"
+        required: false
+        default: "false"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  alembic-migration-check:
+    name: Alembic Migration Check (PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: monta_user
+          POSTGRES_PASSWORD: monta_pass
+          POSTGRES_DB: monta
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Run Alembic upgrade head
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+asyncpg://monta_user:monta_pass@localhost:5432/monta
+        run: |
+          alembic upgrade head
+          alembic current
+
+  backend-tests:
+    name: Backend & Pipeline Tests (Python 3.11 + FFmpeg)
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install -r orchestration/requirements.txt
+          pip install -r workers/requirements.txt
+          pip install pytest pytest-asyncio aiosqlite pillow numpy
+
+      - name: Run full backend & reliability test suite
+        env:
+          PYTHONPATH: .
+          MONTA_AUTH_ENABLED: "false"
+          REDIS_URL: redis://localhost:6379/0
+        run: |
+          pytest -q \
+            tests/test_reliability_and_ops_gates.py \
+            tests/test_task_persistence.py \
+            tests/test_graph_and_checkpoints.py \
+            tests/test_security_and_infra.py \
+            tests/test_memory_and_context.py \
+            tests/test_ffmpeg_compiler.py \
+            tests/test_intelligence.py
+
+  frontend-build:
+    name: Frontend Typecheck & Build (Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend/web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/web/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci || npm install
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Production build
+        run: npm run build
+
+  deployment-rollback:
+    name: Deployment Rollback (K8s & DB)
+    runs-on: ubuntu-latest
+    needs: [alembic-migration-check, backend-tests, frontend-build]
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.rollback == 'true') ||
+      (github.ref == 'refs/heads/main' && failure())
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Execute Kubernetes & DB rollback
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+          KUBE_NAMESPACE: monta
+        run: |
+          if [ -z "${KUBE_CONFIG_B64}" ]; then
+            echo "KUBE_CONFIG_B64 secret not configured; printing dry-run rollback commands:"
+            echo "  kubectl -n ${KUBE_NAMESPACE} rollout undo deployment/monta-backend"
+            echo "  kubectl -n ${KUBE_NAMESPACE} rollout undo deployment/monta-worker"
+            echo "  kubectl -n ${KUBE_NAMESPACE} rollout undo deployment/monta-frontend"
+            echo "  (cd backend && alembic downgrade -1)"
+            echo "  ./scripts/backup_restore.sh restore <latest-backup.sql>"
+            exit 0
+          fi
+          mkdir -p ~/.kube
+          echo "${KUBE_CONFIG_B64}" | base64 -d > ~/.kube/config
+          kubectl -n "${KUBE_NAMESPACE}" rollout undo deployment/monta-backend
+          kubectl -n "${KUBE_NAMESPACE}" rollout undo deployment/monta-worker
+          kubectl -n "${KUBE_NAMESPACE}" rollout undo deployment/monta-frontend
+          kubectl -n "${KUBE_NAMESPACE}" rollout status deployment/monta-backend --timeout=180s
+          kubectl -n "${KUBE_NAMESPACE}" rollout status deployment/monta-worker --timeout=180s
+          kubectl -n "${KUBE_NAMESPACE}" rollout status deployment/monta-frontend --timeout=180s

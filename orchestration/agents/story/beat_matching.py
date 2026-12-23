@@ -517,6 +517,8 @@ def _nonoverlapping(windows: Sequence[BeatWindow]) -> bool:
 def _variable_scene_beats(beats: Sequence[SceneBeatRequirement],
                           clips: Mapping[str, ClipIntelligence], target_duration_s: float,
                           minimum_ending_s: float = 0.0,
+                          *,
+                          prefer_calm: bool = False,
                           ) -> tuple[BeatWindow, ...]:
     """Assemble shorter verified shots; never stretch or repeat a source range."""
     anchors = [_candidates(index, beat, clips, None) for index, beat in enumerate(beats)]
@@ -548,9 +550,18 @@ def _variable_scene_beats(beats: Sequence[SceneBeatRequirement],
                 if (_nonoverlapping(ordered) and any(w.is_anchor for w in ordered) and
                         sum(w.source_out_s - w.source_in_s for w in ordered) >= minimum_beat_s):
                     groups.append(ordered)
-        groups.sort(key=lambda group: (-sum(w.source_out_s - w.source_in_s for w in group),
-                                       -sum(w.relevance for w in group), len(group)))
-        grouped.append(groups[:160])
+        by_capacity = sorted(groups, key=lambda group: (
+            -sum(w.source_out_s - w.source_in_s for w in group),
+            -sum(w.relevance for w in group), len(group)))
+        if prefer_calm:
+            by_calm = sorted(groups, key=lambda group: (
+                sum(1 for w in group if (w.source_out_s - w.source_in_s) < 1.5),
+                len(group),
+                -sum(w.source_out_s - w.source_in_s for w in group),
+                -sum(w.relevance for w in group)))
+            grouped.append(list(dict.fromkeys((*by_calm[:80], *by_capacity[:100])))[:160])
+        else:
+            grouped.append(by_capacity[:160])
     beam: list[tuple[BeatWindow, ...]] = [()]
     for groups in grouped:
         expanded = []
@@ -576,7 +587,15 @@ def _variable_scene_beats(beats: Sequence[SceneBeatRequirement],
             sum(max(w.source_out_s for w in group if w.clip_id == clip_id)
                 for clip_id in {w.clip_id for w in group}),
             -sum(w.source_out_s - w.source_in_s for w in group), len(group)))
-        beam = list(dict.fromkeys((*expanded[:60], *early[:40])))[:100]
+        if prefer_calm:
+            calm = sorted(expanded, key=lambda group: (
+                sum(1 for w in group if (w.source_out_s - w.source_in_s) < 1.5),
+                len(group),
+                -min(target_duration_s, sum(w.source_out_s - w.source_in_s for w in group)),
+                -sum(w.relevance for w in group)))
+            beam = list(dict.fromkeys((*calm[:40], *expanded[:40], *early[:30])))[:110]
+        else:
+            beam = list(dict.fromkeys((*expanded[:60], *early[:40])))[:100]
         if not beam:
             raise BeatMatchError("Required beats have no nonoverlapping, source-ordered short shots")
     feasible = []
@@ -592,9 +611,14 @@ def _variable_scene_beats(beats: Sequence[SceneBeatRequirement],
             f"toward the requested {target_duration_s:.2f}s; no footage was stretched or repeated")
     minimum_beat_ms = {index: round(value * 1000)
                        for index, value in enumerate(minimum_by_beat_s)}
-    for chosen in sorted(feasible, key=lambda group: (
-            len(group), sum(w.source_out_s - w.source_in_s for w in group) - target_duration_s,
-            -sum(w.relevance for w in group))):
+    def _feasible_rank(group: tuple[BeatWindow, ...]):
+        excess = sum(w.source_out_s - w.source_in_s for w in group) - target_duration_s
+        if prefer_calm:
+            short_shots = sum(1 for w in group if (w.source_out_s - w.source_in_s) < 1.5)
+            return (short_shots, len(group), excess, -sum(w.relevance for w in group))
+        return (len(group), excess, -sum(w.relevance for w in group))
+
+    for chosen in sorted(feasible, key=_feasible_rank):
         excess_ms = round((sum(w.source_out_s - w.source_in_s for w in chosen) - target_duration_s) * 1000)
         trimmed = list(chosen)
         beat_duration_ms = {index: round(sum(w.source_out_s - w.source_in_s for w in chosen
@@ -628,7 +652,8 @@ def _variable_scene_beats(beats: Sequence[SceneBeatRequirement],
 
 def match_scene_beats(beats: Sequence[SceneBeatRequirement],
                       clips: Mapping[str, ClipIntelligence], target_duration_s: float,
-                      *, minimum_ending_s: float = 0.0) -> tuple[BeatWindow, ...]:
+                      *, minimum_ending_s: float = 0.0,
+                      prefer_calm: bool = False) -> tuple[BeatWindow, ...]:
     """Select one nonoverlapping source window per beat in prompt order.
 
     Missing evidence raises an actionable error. This is a proposal from local
@@ -644,7 +669,8 @@ def match_scene_beats(beats: Sequence[SceneBeatRequirement],
         choices = _candidates(index, beat, clips, duration)
         if not choices:
             try:
-                return _variable_scene_beats(beats, clips, target_duration_s, minimum_ending_s)
+                return _variable_scene_beats(beats, clips, target_duration_s, minimum_ending_s,
+                                             prefer_calm=prefer_calm)
             except BeatMatchError as variable_error:
                 detail = str(variable_error)
             raise BeatMatchError(

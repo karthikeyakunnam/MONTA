@@ -11,10 +11,11 @@ filename → extension → size → probe → media rules → project quota.
 
 import os
 import re
+import struct
 import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Sequence
 
 from services.media_gateway.config import DEFAULT_LIMITS, GatewayLimits, ResolutionClass
@@ -236,3 +237,152 @@ def validate_identifier(value: str, kind: str) -> str:
     if not ID_PATTERN.match(value or ""):
         raise ValueError(f"invalid {kind}: {value!r}")
     return value
+
+
+# ---------------------------------------------------------------------------
+# Magic-Byte Container Validation & Path / Symlink Hardening
+# ---------------------------------------------------------------------------
+
+_ISO_BMFF_BOXES: frozenset[bytes] = frozenset({
+    b"ftyp",
+    b"moov",
+    b"mdat",
+    b"free",
+    b"skip",
+    b"wide",
+    b"pnot",
+})
+
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+
+
+def validate_safe_path(path: str | Path, allowed_root: Path | None = None) -> Path:
+    """Reject path traversal (``..``), null bytes, and symlinks before reading media."""
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        raise FileRejected([ValidationIssue(
+            ValidationCode.FILENAME_INVALID,
+            "Unsafe file path rejected.",
+            {"reason": "invalid_path"},
+        )])
+
+    if ".." in PurePosixPath(raw).parts or ".." in PureWindowsPath(raw).parts:
+        raise FileRejected([ValidationIssue(
+            ValidationCode.FILENAME_INVALID,
+            "Path traversal is not allowed.",
+            {"reason": "path_traversal"},
+        )])
+
+    candidate = Path(raw)
+    if candidate.is_symlink():
+        raise FileRejected([ValidationIssue(
+            ValidationCode.FILENAME_INVALID,
+            "Symbolic links are not allowed.",
+            {"reason": "symlink_rejected"},
+        )])
+
+    resolved = candidate.resolve()
+    if allowed_root is not None:
+        root_resolved = allowed_root.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise FileRejected([ValidationIssue(
+                ValidationCode.FILENAME_INVALID,
+                "Path escapes the allowed media root.",
+                {"reason": "outside_allowed_root"},
+            )])
+        # Ensure no intermediate path component inside allowed_root is a symlink
+        rel = candidate
+        if candidate.is_absolute():
+            try:
+                rel = candidate.relative_to(allowed_root)
+            except ValueError:
+                rel = resolved.relative_to(root_resolved)
+        cursor = root_resolved
+        for part in rel.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise FileRejected([ValidationIssue(
+                    ValidationCode.FILENAME_INVALID,
+                    "Symbolic links are not allowed.",
+                    {"reason": "symlink_rejected"},
+                )])
+
+    return resolved
+
+
+def detect_container_magic(header: bytes) -> str | None:
+    """Inspect leading magic bytes and return the detected video container family, or ``None``.
+
+    Recognised containers:
+    * ``mp4`` — ISO Base Media File Format (MP4 / MOV): valid box size + ``ftyp``/``moov``/``mdat``/etc.
+    * ``matroska`` — MKV / WebM: EBML magic ``0x1A 0x45 0xDF 0xA3``.
+    * ``avi`` — RIFF AVI: ``RIFF....AVI ``.
+
+    Plain text, HTML, XML, ELF/PE/Mach-O executables, ZIP/PK archives, PDFs, scripts,
+    and arbitrary binary blobs return ``None``.
+    """
+    if not header or len(header) < 8:
+        return None
+
+    # MKV / WebM (EBML)
+    if header.startswith(_EBML_MAGIC):
+        return "matroska"
+
+    # AVI (RIFF .... AVI )
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"AVI ":
+        return "avi"
+
+    # MP4 / MOV (ISO BMFF)
+    box_type = header[4:8]
+    if box_type in _ISO_BMFF_BOXES:
+        box_size = struct.unpack(">I", header[:4])[0]
+        # ISO BMFF box size is 0 (extends to EOF), 1 (64-bit extended size), or >= 8
+        if box_size == 0 or box_size == 1 or box_size >= 8:
+            return "mp4"
+
+    return None
+
+
+def check_magic_bytes(
+    source: bytes | Path,
+    filename: str | None = None,
+    limits: GatewayLimits = DEFAULT_LIMITS,
+    *,
+    allowed_root: Path | None = None,
+) -> ValidationIssue | None:
+    """Validate that ``source`` (header bytes or file path) has real video container magic bytes."""
+    if isinstance(source, Path):
+        resolved = validate_safe_path(source, allowed_root=allowed_root)
+        try:
+            with resolved.open("rb") as handle:
+                header = handle.read(64)
+        except OSError:
+            return ValidationIssue(
+                ValidationCode.UNREADABLE_MEDIA,
+                "This file could not be read as video.",
+                {"reason": "unreadable_file", "filename": filename},
+            )
+    else:
+        header = bytes(source[:64])
+
+    detected = detect_container_magic(header)
+    if detected is None:
+        return ValidationIssue(
+            ValidationCode.UNREADABLE_MEDIA,
+            "This file could not be read as video. Its contents do not match a valid video container.",
+            {"reason": "invalid_magic_bytes", "filename": filename},
+        )
+
+    # Map detected container family to allowed_containers tokens
+    family_tokens: dict[str, set[str]] = {
+        "mp4": {"mp4", "mov"},
+        "matroska": {"matroska", "webm"},
+        "avi": {"avi"},
+    }
+    if not (family_tokens.get(detected, set()) & limits.allowed_containers):
+        return ValidationIssue(
+            ValidationCode.UNSUPPORTED_CONTAINER,
+            f"This file is not a supported video container. Upload {limits.extension_list}.",
+            {"container": detected, "allowed": sorted(limits.allowed_containers)},
+        )
+    return None

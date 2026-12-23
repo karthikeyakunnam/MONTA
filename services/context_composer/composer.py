@@ -52,16 +52,14 @@ def _pace_similarity(a: str, b: Pace) -> float:
         return 0.0
 
 
+def filter_owned_records(records, user_id: str) -> tuple:
+    """Enforce tenant isolation: only include projects owned by the requesting user_id."""
+    return tuple(r for r in records if r.user_id == user_id)
+
+
 def anonymize_foreign(records, user_id: str) -> tuple:
-    """Other creators' successes are useful as patterns, never as identities: strip their ids."""
-    out = []
-    for r in records:
-        if r.user_id == user_id:
-            out.append(r)
-            continue
-        ref = hashlib.sha256(f"monta:{r.project_id}".encode()).hexdigest()[:16]
-        out.append(revalidate(r, user_id="anonymous", project_id=ref, record_id=ref))
-    return tuple(out)
+    """Backwards-compatible alias that strictly filters to the requesting user's own records."""
+    return filter_owned_records(records, user_id)
 
 
 def rank_style_presets(intent: IntentAnalysis, presets: Mapping[str, dict], limit: int = 3) -> tuple[StylePresetRef, ...]:
@@ -151,7 +149,7 @@ class ContextComposer:
             intent=intent,
             user_preferences=prefs,
             historical_edits=tuple(history),
-            previous_successful_projects=anonymize_foreign(successful, user_id),
+            previous_successful_projects=filter_owned_records(successful, user_id),
             style_presets=rank_style_presets(intent, self.style_presets),
             story_patterns=tuple(priors),
             platform=PLATFORM_SPECS[intent.target_platform.value],
@@ -180,7 +178,7 @@ class ContextComposer:
                 kept = tuple(s for s in pack.provenance if s.source not in ("pattern_priors", "successful_projects"))
                 updates |= {
                     "story_patterns": tuple(priors),
-                    "previous_successful_projects": anonymize_foreign(successful, pack.user_id),
+                    "previous_successful_projects": filter_owned_records(successful, pack.user_id),
                     "provenance": kept + (s_priors, s_success),
                 }
         if intent.target_platform.value != pack.platform.platform:

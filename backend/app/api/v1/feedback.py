@@ -12,9 +12,11 @@ Endpoints for:
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Query, Header
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
+from app.core.audit import record_audit_event
+from app.dependencies import current_user_id
 from memory.feedback_loop import FeedbackLoop
 
 logger = logging.getLogger("monta.api.v1.feedback")
@@ -42,12 +44,12 @@ class FeedbackSubmission(BaseModel):
 @router.post("/")
 async def submit_feedback(
     body: FeedbackSubmission,
-    x_monta_user: str = Header("local", alias="X-MONTA-User"),
+    user_id: str = Depends(current_user_id),
 ):
     """Submit user feedback for an edit."""
     try:
         record = await _feedback_loop.process_feedback(
-            user_id=x_monta_user,
+            user_id=user_id,
             project_id=body.project_id,
             edit_id=body.edit_id,
             liked=body.liked,
@@ -74,12 +76,12 @@ async def submit_feedback(
 
 @router.get("/preferences")
 async def get_preferences(
-    x_monta_user: str = Header("local", alias="X-MONTA-User"),
+    user_id: str = Depends(current_user_id),
 ):
     """Get aggregated preferences learned for the requesting user."""
     try:
-        prefs = await _feedback_loop.get_user_preferences(x_monta_user)
-        return {"user_id": x_monta_user, "preferences": prefs}
+        prefs = await _feedback_loop.get_user_preferences(user_id)
+        return {"user_id": user_id, "preferences": prefs}
     except Exception as e:
         logger.error("Failed to retrieve preferences: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -88,35 +90,48 @@ async def get_preferences(
 @router.get("/liked")
 async def get_liked(
     limit: int = Query(10, ge=1, le=50),
-    x_monta_user: str = Header("local", alias="X-MONTA-User"),
+    user_id: str = Depends(current_user_id),
 ):
     """Get liked edit examples for the user."""
     try:
-        examples = await _feedback_loop.get_liked_examples(x_monta_user, limit=limit)
-        return {"user_id": x_monta_user, "liked_examples": examples}
+        examples = await _feedback_loop.get_liked_examples(user_id, limit=limit)
+        return {"user_id": user_id, "liked_examples": examples}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.post("/reset")
 async def reset_preferences(
-    x_monta_user: str = Header("local", alias="X-MONTA-User"),
+    user_id: str = Depends(current_user_id),
 ):
     """Delete all recorded feedback for this user (privacy reset)."""
     try:
-        deleted = await _feedback_loop.reset_user(x_monta_user)
-        return {"user_id": x_monta_user, "reset": deleted}
+        deleted = await _feedback_loop.reset_user(user_id)
+        record_audit_event(
+            "gdpr.reset",
+            actor=user_id,
+            resource="user_feedback",
+            resource_id=user_id,
+            metadata={"deleted": deleted},
+        )
+        return {"user_id": user_id, "reset": deleted}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @router.get("/export")
 async def export_data(
-    x_monta_user: str = Header("local", alias="X-MONTA-User"),
+    user_id: str = Depends(current_user_id),
 ):
     """Export all user data (GDPR compliance)."""
     try:
-        data = await _feedback_loop.export_user_data(x_monta_user)
+        data = await _feedback_loop.export_user_data(user_id)
+        record_audit_event(
+            "gdpr.export",
+            actor=user_id,
+            resource="user_feedback",
+            resource_id=user_id,
+        )
         return data
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

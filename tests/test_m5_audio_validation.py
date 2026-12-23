@@ -455,37 +455,53 @@ async def test_audio_duration_accuracy_across_styles(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# M5.6 — Voiceover / DJRemix / BeatExtension unsupported documentation check
+# M5.6 — Voiceover / DJRemix / BeatExtension real implementation checks
 # ---------------------------------------------------------------------------
 
-def test_voiceover_stub_documented_returns_empty():
-    """VoiceoverGenerator.generate must return empty string (stub) without raising."""
+async def test_voiceover_real_implementation(tmp_path):
+    """VoiceoverGenerator.generate must synthesize valid 48kHz stereo normalized audio."""
     from services.audio_studio.voiceover import VoiceoverGenerator
-    vg = VoiceoverGenerator()
-    result = asyncio.run(
-        vg.generate("Test narration text", voice="default")
-    )
-    # Stub: returns empty string — this IS the documented behavior
-    assert isinstance(result, str)
-    # Document: not supported
-    assert result == "", "VoiceoverGenerator is a stub; TTS model not integrated"
+    if not shutil.which("say") and not shutil.which("espeak-ng"):
+        pytest.skip("No local TTS engine (say/espeak-ng) installed")
+    vg = VoiceoverGenerator(output_dir=str(tmp_path))
+    result = await vg.generate("Welcome to MONTA studio.", voice="default", emotion="neutral")
+    assert Path(result).exists()
+    info = _ffprobe_audio(result)
+    assert info["sample_rate"] == 48000
+    assert info["channels"] == 2
+    assert info["duration_s"] > 0.3
+    loud = _measure_peak_loudness(result)
+    assert loud["max_volume_db"] is not None
+    assert loud["max_volume_db"] < 0.0, f"Voiceover clipped at {loud['max_volume_db']} dBFS"
 
 
-def test_dj_remix_stub_documented():
-    """DJRemix.remix must return empty string (stub) without raising."""
+async def test_dj_remix_real_implementation(tmp_path):
+    """DJRemix.remix must apply tempo/EQ/echo FX and produce valid non-clipping audio."""
     from services.audio_studio.dj_remix import DJRemix
-    result = asyncio.run(
-        DJRemix().remix("/fake/track.m4a", style="hype")
-    )
-    assert isinstance(result, str)
-    assert result == "", "DJRemix is a stub; beat detection/remix not integrated"
+    gen = MusicGenerator(output_dir=str(tmp_path))
+    src = await gen.generate(mood="cinematic", duration=3.0)
+    result = await DJRemix(output_dir=str(tmp_path)).remix(src, style="hype", bpm_target=140)
+    assert Path(result).exists()
+    info = _ffprobe_audio(result)
+    assert info["sample_rate"] == 48000
+    assert info["channels"] == 2
+    assert info["duration_s"] > 1.0
+    loud = _measure_peak_loudness(result)
+    assert loud["max_volume_db"] is not None
+    assert loud["max_volume_db"] < 0.0, f"DJRemix clipped at {loud['max_volume_db']} dBFS"
 
 
-def test_beat_extension_stub_documented():
-    """BeatExtender.extend must return empty string (stub) without raising."""
+async def test_beat_extension_real_implementation(tmp_path):
+    """BeatExtender.extend must seamlessly extend a track to the target duration."""
     from services.audio_studio.beat_extension import BeatExtender
-    result = asyncio.run(
-        BeatExtender().extend("/fake/track.m4a", target_duration=30.0)
-    )
-    assert isinstance(result, str)
-    assert result == "", "BeatExtender is a stub; loop-point detection not integrated"
+    gen = MusicGenerator(output_dir=str(tmp_path))
+    src = await gen.generate(mood="hype", duration=3.0)
+    result = await BeatExtender(output_dir=str(tmp_path)).extend(src, target_duration=8.0)
+    assert Path(result).exists()
+    info = _ffprobe_audio(result)
+    assert info["sample_rate"] == 48000
+    assert info["channels"] == 2
+    assert info["duration_s"] == pytest.approx(8.0, abs=0.6)
+    loud = _measure_peak_loudness(result)
+    assert loud["max_volume_db"] is not None
+    assert loud["max_volume_db"] < 0.0, f"BeatExtender clipped at {loud['max_volume_db']} dBFS"

@@ -38,10 +38,24 @@ model_weights/
 *.ggml
 
 # Storage
-storage/uploads/*
-storage/renders/*
+storage/*
 !storage/uploads/.gitkeep
 !storage/renders/.gitkeep
+
+# Secrets & certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+
+# Model weights & build artifacts
+*.pt
+*.pth
+*.tsbuildinfo
+benchmark_report.json
 
 # Logs
 *.log

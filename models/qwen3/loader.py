@@ -1,10 +1,26 @@
-"""MONTA — Qwen 3 Loader."""
+"""MONTA — Qwen 3 Loader Wrapper (delegates to shared.local_runtime)."""
+
+from __future__ import annotations
+
+from shared.local_runtime import OllamaRuntime
+from shared.local_runtime.base import RuntimeHealth
 
 
 class Qwen3Loader:
-    """Load Qwen 3 model for text generation."""
+    """Thin loader delegating Qwen model availability checks to ``shared.local_runtime``."""
 
-    async def load(self, model_path: str = None):
-        """Load Qwen 3 model."""
-        # TODO: Load with transformers or vLLM
-        pass
+    def __init__(self, runtime: OllamaRuntime | None = None, default_model: str = "qwen2.5:7b"):
+        self._runtime = runtime or OllamaRuntime()
+        self.default_model = default_model
+
+    async def load(self, model_path: str | None = None) -> dict:
+        """Verify runtime health and return resolved Qwen model handle metadata."""
+        target = model_path or self.default_model
+        health: RuntimeHealth = await self._runtime.health_check()
+        installed = any(m.name == target or m.name.startswith(f"{target}:") for m in health.loaded_models)
+        return {
+            "model": target,
+            "runtime": health.runtime_type.value,
+            "available": health.available,
+            "installed": installed,
+        }

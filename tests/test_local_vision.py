@@ -108,7 +108,7 @@ async def test_frame_bounding_to_max_vlm_frames():
 
 
 async def test_vlm_empty_description_raises_error():
-    vlm_provider = ScriptedProvider(["   "], vision=True)
+    vlm_provider = ScriptedProvider(["   ", "   "], vision=True)
     text_provider = ScriptedProvider([SAMPLE_STRUCTURED_JSON], vision=False)
 
     pipeline = LocalVisionPipeline(vlm_provider=vlm_provider, text_provider=text_provider)
@@ -116,6 +116,18 @@ async def test_vlm_empty_description_raises_error():
 
     with pytest.raises(ProviderResponseError, match="VLM returned empty description"):
         await pipeline.observe(_meta(), frames, [0.0])
+
+
+async def test_vlm_empty_description_recovers_with_fallback_prompt():
+    vlm_provider = ScriptedProvider(["   ", SAMPLE_VLM_DESCRIPTION], vision=True)
+    text_provider = ScriptedProvider([SAMPLE_STRUCTURED_JSON], vision=False)
+
+    pipeline = LocalVisionPipeline(vlm_provider=vlm_provider, text_provider=text_provider)
+    frames = [ImagePart(data=b"\xff\xd8\xff\xe0")]
+
+    obs = await pipeline.observe(_meta(), frames, [0.0])
+    assert obs.scene_type == "gym"
+    assert not vlm_provider.responses
 
 
 async def test_observe_with_arbitration_compatibility():

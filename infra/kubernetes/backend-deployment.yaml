@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: monta-backend
+  namespace: monta
+  labels:
+    app: monta-backend
+    app.kubernetes.io/component: api
+    app.kubernetes.io/part-of: monta
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: monta-backend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: monta-backend
+        app.kubernetes.io/component: api
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/api/v1/metrics"
+        prometheus.io/port: "8000"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+      containers:
+        - name: backend
+          image: ghcr.io/monta/monta-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+          env:
+            - name: APP_ENV
+              value: "production"
+            - name: DEBUG
+              value: "false"
+            - name: MONTA_AUTH_ENABLED
+              value: "true"
+            - name: MONTA_ALLOWED_MEDIA_ROOTS
+              value: "/app/storage"
+          envFrom:
+            - configMapRef:
+                name: monta-config
+                optional: true
+            - secretRef:
+                name: monta-secrets
+                optional: true
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: media-storage
+              mountPath: /app/storage
+      volumes:
+        - name: media-storage
+          persistentVolumeClaim:
+            claimName: monta-media-pvc

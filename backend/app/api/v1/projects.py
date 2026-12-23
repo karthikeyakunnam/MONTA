@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.audit import record_audit_event
 from app.dependencies import current_user_id, get_db, get_limits, get_progress_bus, get_queue, get_storage
 from app.models import ACTIVE_STATUSES, ClipStatus, Job, ProjectStatus, Render
 from app.schemas.project import (
@@ -296,6 +297,13 @@ async def promote_render(project_id: str, render_id: str, payload: PromoteRender
                                "current_render_id": render_id,
                                "promotion_pending_render_id": None}
     await db.flush()
+    record_audit_event(
+        "render.promote",
+        actor=user_id,
+        resource="render",
+        resource_id=render_id,
+        metadata={"project_id": project_id, "prompt_version": project.prompt_version},
+    )
     return PromoteRenderResult(render_id=render_id)
 
 
@@ -308,6 +316,12 @@ async def delete_project(project_id: str, db: AsyncSession = Depends(get_db), us
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
     except ProjectConflict as e:
         raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
+    record_audit_event(
+        "project.delete",
+        actor=user_id,
+        resource="project",
+        resource_id=project_id,
+    )
 
 
 @router.post("/{project_id}/pipeline", response_model=JobSubmission, status_code=status.HTTP_202_ACCEPTED)

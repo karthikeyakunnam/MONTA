@@ -186,6 +186,26 @@ class LocalVisionPipeline:
 
         description = response.text.strip()
         if not description:
+            # Cold-loaded small VLMs (e.g. moondream) occasionally return empty output
+            # on long prompts. Retry once with a concise factual prompt and mild
+            # sampling temperature before failing the frame.
+            fallback_messages = [
+                Message.user(
+                    "Describe what is visibly happening in this image in 2-3 factual sentences: "
+                    "people, actions, setting, objects, and any visible text.",
+                    images=tuple(frames),
+                ),
+            ]
+            fallback_config = GenerationConfig(
+                temperature=max(0.2, self.vlm_config.temperature),
+                max_output_tokens=self.vlm_config.max_output_tokens,
+                json_output=False,
+                timeout_s=self.vlm_config.timeout_s,
+            )
+            with span("local_vision.describe_fallback", model=self.vlm.model_id, n_frames=len(frames)):
+                response = await self.vlm.generate(fallback_messages, fallback_config)
+            description = response.text.strip()
+        if not description:
             raise ProviderResponseError(
                 "VLM returned empty description",
                 provider=self.vlm.name,

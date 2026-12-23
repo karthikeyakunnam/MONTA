@@ -50,12 +50,16 @@ class MontaState(TypedDict, total=False):
 
     # --- Layer 9: Timeline Generator (final edit sequence) ---
     timeline: List[dict]
+    timeline_ir: Optional[dict]
 
     # --- Layer 10: Audio Studio ---
     audio_config: dict
+    captions: List[dict]
+    has_dialogue: bool
 
     # --- Layer 11: Edit Executor ---
     edit_result: dict
+    output_path: Optional[str]
 
     # --- Layer 12: Critic System ---
     critic_score: float

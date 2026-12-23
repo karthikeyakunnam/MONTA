@@ -164,6 +164,21 @@ def adapt_pattern(pattern: StoryPattern, pack: ContextPack, clips: Sequence[Clip
     # 1. Merge acts when footage is scarce (never drop the hero act).
     acts = list(pattern.acts)
     hero_template = pattern.acts[pattern.act_at(pattern.hero_moment_position)]
+    # Trailer / pure-build requests should build to the climax rather than spend the
+    # closing act cooling down in a low-energy "fall" resolve.
+    ref_val = (intent.reference_style.value if intent.reference_style else "").casefold()
+    wants_pure_build = (
+        ref_val == "movie trailer"
+        or intent.creative_brief.energy_trajectory == "build"
+    )
+    if (
+        wants_pure_build
+        and len(acts) >= 3
+        and acts[-1] is not hero_template
+        and acts[-1].energy_direction == "fall"
+    ):
+        dropped = acts.pop()
+        notes.append(f"dropped closing fall act '{dropped.act_id}' to preserve building trailer/climax arc")
     while len(acts) > max(1, len(clips)):
         removable = [a for a in acts if a is not hero_template]
         victim = min(removable, key=lambda a: a.share)
@@ -210,6 +225,10 @@ def adapt_pattern(pattern: StoryPattern, pack: ContextPack, clips: Sequence[Clip
         cursor += share
 
     hero_index = next(i for i, a in enumerate(adapted) if a.template.act_id == hero_template.act_id)
-    return AdaptedPattern(pattern=pattern, acts=tuple(adapted), target_duration_s=round(target, 3),
+    effective_pattern = pattern
+    if total_share < 1.0 - 1e-6:
+        scaled_hero_pos = round(clamp(pattern.hero_moment_position / total_share, 0.05, 0.95), 4)
+        effective_pattern = revalidate(pattern, hero_moment_position=scaled_hero_pos)
+    return AdaptedPattern(pattern=effective_pattern, acts=tuple(adapted), target_duration_s=round(target, 3),
                           hero_act_index=hero_index, adaptations=tuple(notes), global_pace=pace,
                           requested_duration_s=requested)

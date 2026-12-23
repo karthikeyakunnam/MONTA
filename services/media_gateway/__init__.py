@@ -21,12 +21,16 @@ from services.media_gateway.validation import (
     FileRejected,
     ValidationCode,
     ValidationIssue,
+    check_magic_bytes,
+    detect_container_magic,
     sanitize_filename,
     validate_identifier,
+    validate_safe_path,
 )
 
 __all__ = [
     "AudioStreamInfo", "ClipQuota", "DEFAULT_LIMITS", "DuplicateMatch", "FileRejected", "GatewayLimits",
     "IngestResult", "LocalMediaStorage", "MediaGateway", "MediaMetadata", "MediaProbeError", "MetadataExtractor",
-    "ResolutionClass", "StoredFile", "ValidationCode", "ValidationIssue", "sanitize_filename", "validate_identifier",
+    "ResolutionClass", "StoredFile", "ValidationCode", "ValidationIssue", "check_magic_bytes",
+    "detect_container_magic", "sanitize_filename", "validate_identifier", "validate_safe_path",
 ]

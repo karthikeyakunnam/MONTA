@@ -5,10 +5,13 @@ Compiles a validated Timeline IR into a safe, structured FFmpeg argv command lis
 and complex filtergraph. Never executes shell strings.
 """
 
+import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Sequence
 
+from shared.constants import MAX_CLIP_DURATION_SECONDS
 from shared.contracts.timeline import (
     ScaleMode,
     TimelineIR,
@@ -16,6 +19,36 @@ from shared.contracts.timeline import (
     VideoSegmentIR,
 )
 from shared.hardware.profile import DeviceType, HardwareProfile, VideoEncoder
+
+PROTOCOL_WHITELIST_ARGS: tuple[str, str] = ("-protocol_whitelist", "file,pipe")
+_FORBIDDEN_INPUT_PREFIXES = ("-", "concat:", "subfile:", "pipe:", "data:", "fd:")
+
+
+def _parse_allowed_roots(roots: Optional[Sequence[str | Path]]) -> tuple[Path, ...]:
+    if roots is not None:
+        return tuple(Path(r).resolve() for r in roots)
+    raw = os.getenv("MONTA_ALLOWED_MEDIA_ROOTS", "").strip()
+    if not raw:
+        return ()
+    return tuple(Path(p.strip()).resolve() for p in re.split(r"[,:]", raw) if p.strip())
+
+
+def validate_media_path(path: str, allowed_roots: tuple[Path, ...]) -> str:
+    """Validate an FFmpeg input path, resolving symlinks and enforcing allowed roots when configured."""
+    if not path or "\x00" in path or "://" in path or path.startswith(_FORBIDDEN_INPUT_PREFIXES):
+        raise ValueError(f"Unsafe FFmpeg input path rejected: '{path[:80]}'")
+    if not allowed_roots:
+        return path
+    p = Path(path)
+    try:
+        resolved = p.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Media input does not exist: '{path}'") from exc
+    if not resolved.is_file():
+        raise ValueError(f"Media input is not a regular file: '{path}'")
+    if not any(resolved.is_relative_to(root) for root in allowed_roots):
+        raise ValueError(f"Media input outside allowed media roots: '{path}' -> '{resolved}'")
+    return str(resolved)
 
 
 @dataclass(frozen=True)
@@ -40,9 +73,13 @@ class FFmpegCompiler:
         self,
         ffmpeg_bin: str = "ffmpeg",
         hardware_profile: Optional[HardwareProfile] = None,
+        allowed_media_roots: Optional[Sequence[str | Path]] = None,
+        max_clip_duration_s: float = MAX_CLIP_DURATION_SECONDS,
     ):
         self.ffmpeg_bin = ffmpeg_bin
         self.hardware = hardware_profile
+        self.allowed_media_roots = _parse_allowed_roots(allowed_media_roots)
+        self.max_clip_duration_s = max_clip_duration_s
 
     def compile(
         self,
@@ -55,17 +92,26 @@ class FFmpegCompiler:
         unique_inputs: list[str] = []
         input_index_map: dict[str, int] = {}
 
-        # Collect unique input video files
+        # Validate duration limits and collect unique input video files
         for seg in timeline.video_segments:
+            source_dur_s = (seg.source_out_ms - seg.source_in_ms) / 1000.0
+            timeline_dur_s = seg.timeline_duration_ms / 1000.0
+            if source_dur_s > self.max_clip_duration_s or timeline_dur_s > self.max_clip_duration_s:
+                raise ValueError(
+                    f"Segment '{seg.segment_id}' duration ({max(source_dur_s, timeline_dur_s):.2f}s) "
+                    f"exceeds max_clip_duration_s ({self.max_clip_duration_s:.2f}s)"
+                )
+            safe_source = validate_media_path(seg.source_path, self.allowed_media_roots)
             if seg.source_path not in input_index_map:
                 input_index_map[seg.source_path] = len(unique_inputs)
-                unique_inputs.append(seg.source_path)
+                unique_inputs.append(safe_source)
 
         # Collect unique external audio files
         for audio in timeline.audio_segments:
+            safe_audio = validate_media_path(audio.source_path, self.allowed_media_roots)
             if audio.source_path not in input_index_map:
                 input_index_map[audio.source_path] = len(unique_inputs)
-                unique_inputs.append(audio.source_path)
+                unique_inputs.append(safe_audio)
 
         overlay_inputs: set[str] = set()
         output_dir = Path(out_path).parent
@@ -369,14 +415,14 @@ class FFmpegCompiler:
         encoder = self._resolve_encoder(timeline, force_cpu=force_cpu)
         encoding_args = self._build_encoder_args(encoder, timeline)
 
-        # 6. Build command array
-        argv = [self.ffmpeg_bin, "-y", "-v", "error", "-nostdin", "-protocol_whitelist", "file,pipe"]
+        # 6. Build command array (apply -protocol_whitelist per input so every -i is restricted)
+        argv = [self.ffmpeg_bin, "-y", "-v", "error", "-nostdin"]
 
         for inp in unique_inputs:
             if inp in overlay_inputs:
-                argv.extend(["-loop", "1", "-framerate", f"{fps:.4f}", "-i", inp])
+                argv.extend([*PROTOCOL_WHITELIST_ARGS, "-loop", "1", "-framerate", f"{fps:.4f}", "-i", inp])
             else:
-                argv.extend(["-i", inp])
+                argv.extend([*PROTOCOL_WHITELIST_ARGS, "-i", inp])
 
         argv.extend([
             "-filter_complex", full_filtergraph,

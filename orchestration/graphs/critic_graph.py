@@ -6,6 +6,8 @@ Checks story quality, pacing, music sync, caption timing, visual consistency,
 aggregates scores, and manages the bounded revision loop.
 """
 
+from typing import Any, Optional
+
 from langgraph.graph import StateGraph, END
 from orchestration.agents.critic.evaluator import CriticEvaluator
 from orchestration.agents.critic.retry_logic import RetryManager
@@ -15,6 +17,22 @@ from orchestration.state.graph_state import MontaState
 _evaluator = CriticEvaluator()
 _scoring = ScoringSystem()
 _retry_manager = RetryManager()
+
+
+def _extract_intent_value(intent: Any, key: str, default: Optional[str] = None) -> Optional[str]:
+    """Extract a scalar value from either a flat intent dict or an IntentAnalysis JSON dict."""
+    if not intent:
+        return default
+    raw = intent.get(key) if isinstance(intent, dict) else getattr(intent, key, None)
+    if raw is None:
+        return default
+    if isinstance(raw, dict) and "value" in raw:
+        val = raw["value"]
+        return str(val) if val is not None else default
+    if hasattr(raw, "value"):
+        val = raw.value
+        return str(val.value if hasattr(val, "value") else val) if val is not None else default
+    return str(raw)
 
 
 def build_critic_graph() -> StateGraph:
@@ -41,8 +59,11 @@ def build_critic_graph() -> StateGraph:
 
 async def evaluate_story_node(state: MontaState) -> dict:
     """Evaluate story quality and narrative coherence."""
-    timeline = state.get("timeline") or []
-    score, feedback = _evaluator.evaluate_story_quality(timeline)
+    timeline = state.get("timeline") or state.get("story_timeline") or []
+    score, feedback = _evaluator.evaluate_story_quality(
+        timeline,
+        story_plan=state.get("story_plan"),
+    )
     fb_dict = dict(state.get("critic_feedback") or {})
     fb_dict["story"] = feedback
     return {
@@ -53,10 +74,10 @@ async def evaluate_story_node(state: MontaState) -> dict:
 
 async def evaluate_pacing_node(state: MontaState) -> dict:
     """Evaluate pacing matches the intended mood."""
-    timeline = state.get("timeline") or []
+    timeline = state.get("timeline") or state.get("story_timeline") or []
     intent = state.get("intent") or {}
-    pace = intent.get("pace", "medium") if isinstance(intent, dict) else getattr(intent, "pace", "medium")
-    score, feedback = _evaluator.evaluate_pacing(timeline, target_pace=str(pace))
+    pace = _extract_intent_value(intent, "pace", default="medium") or "medium"
+    score, feedback = _evaluator.evaluate_pacing(timeline, target_pace=pace)
     fb_dict = dict(state.get("critic_feedback") or {})
     fb_dict["pacing"] = feedback
     return {
@@ -69,7 +90,12 @@ async def evaluate_music_node(state: MontaState) -> dict:
     """Evaluate music sync with visual cuts."""
     audio_cfg = state.get("audio_config") or {}
     audio_tracks = audio_cfg.get("tracks", []) if isinstance(audio_cfg, dict) else []
-    has_dialogue = bool(state.get("has_dialogue", False))
+    has_dialogue = bool(
+        state.get(
+            "has_dialogue",
+            audio_cfg.get("has_foreground_audio", False) if isinstance(audio_cfg, dict) else False,
+        )
+    )
     score, feedback = _evaluator.evaluate_music_sync(audio_tracks, has_dialogue=has_dialogue)
     fb_dict = dict(state.get("critic_feedback") or {})
     fb_dict["music"] = feedback
@@ -93,10 +119,18 @@ async def evaluate_captions_node(state: MontaState) -> dict:
 
 async def evaluate_visual_node(state: MontaState) -> dict:
     """Evaluate visual consistency (color grading, transitions)."""
-    timeline = state.get("timeline") or []
+    timeline = state.get("timeline") or state.get("story_timeline") or []
     intent = state.get("intent") or {}
-    color = intent.get("color") if isinstance(intent, dict) else getattr(intent, "color_grade", None)
-    score, feedback = _evaluator.evaluate_visual_consistency(timeline, color_grade=str(color) if color else None)
+    style_cfg = state.get("style_config") or {}
+    color = (
+        (style_cfg.get("color_grade") if isinstance(style_cfg, dict) else None)
+        or _extract_intent_value(intent, "color_grade")
+        or _extract_intent_value(intent, "color")
+    )
+    score, feedback = _evaluator.evaluate_visual_consistency(
+        timeline,
+        color_grade=str(color) if color else None,
+    )
     fb_dict = dict(state.get("critic_feedback") or {})
     fb_dict["visual"] = feedback
     return {

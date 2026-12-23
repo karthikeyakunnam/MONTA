@@ -1,0 +1,70 @@
+groups:
+  - name: monta_reliability_alerts
+    interval: 30s
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          (
+            sum(rate(monta_requests_total{outcome="error"}[5m]))
+            /
+            clamp_min(sum(rate(monta_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: monta
+        annotations:
+          summary: "High MONTA pipeline error rate (> 5%)"
+          description: "Pipeline request failure ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: SlowRenderP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(monta_media_tool_seconds_bucket{tool="ffmpeg"}[10m])) by (le)
+          ) > 120
+        for: 10m
+        labels:
+          severity: warning
+          service: monta
+        annotations:
+          summary: "Slow FFmpeg render P95 (> 120s)"
+          description: "95th percentile FFmpeg render time has exceeded 120s (current: {{ $value | humanizeDuration }})."
+
+      - alert: QueueBacklog
+        expr: |
+          (
+            sum(increase(monta_jobs_submitted_total{outcome="accepted"}[15m]))
+            -
+            sum(increase(monta_job_state_total{state=~"succeeded|failed|cancelled"}[15m]))
+          ) > 20
+        for: 5m
+        labels:
+          severity: warning
+          service: monta
+        annotations:
+          summary: "MONTA job queue backlog growing"
+          description: "More than 20 jobs have accumulated in the queue over the last 15 minutes (net backlog: {{ $value }})."
+
+      - alert: WorkerDown
+        expr: |
+          up{job="monta-backend"} == 0
+          or
+          absent(up{job="monta-backend"}) == 1
+        for: 2m
+        labels:
+          severity: critical
+          service: monta
+        annotations:
+          summary: "MONTA backend/worker scrape target is down"
+          description: "Prometheus cannot scrape MONTA metrics target {{ $labels.instance }} for more than 2 minutes."
+
+      - alert: ProviderCircuitBreakerOpen
+        expr: max(monta_circuit_open) == 1
+        for: 3m
+        labels:
+          severity: warning
+          service: monta
+        annotations:
+          summary: "Model provider circuit breaker open"
+          description: "Circuit breaker is open for provider={{ $labels.provider }} model={{ $labels.model }}."

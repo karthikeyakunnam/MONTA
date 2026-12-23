@@ -27,9 +27,11 @@ from shared.providers.errors import (
     ProviderUnavailableError,
     StructuredOutputError,
 )
+from shared.providers.ratelimit import RateLimitDecision, RedisRateLimiter
 
 __all__ = [
     "Capability", "GenerationConfig", "ImagePart", "Message", "ModelProvider", "ModelResponse", "TextPart",
     "CapabilityError", "CircuitOpenError", "ProviderAuthError", "ProviderError", "ProviderRateLimitError",
     "ProviderResponseError", "ProviderTimeoutError", "ProviderUnavailableError", "StructuredOutputError",
+    "RateLimitDecision", "RedisRateLimiter",
 ]

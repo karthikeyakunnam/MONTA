@@ -24,10 +24,13 @@ import logging
 import math
 import os
 import re
+import threading
+import uuid
 from datetime import datetime, timezone
 
 from celery import Task
 
+from orchestration.state.checkpoints import CheckpointStore
 from workers.celery_app import app
 
 logger = logging.getLogger("monta.worker.pipeline")
@@ -36,6 +39,114 @@ MAX_RETRIES = 2
 RETRY_BACKOFF_S = 10
 DURATION_TOLERANCE_ABS_S = 0.5
 DURATION_TOLERANCE_RELATIVE = 0.05
+DEFAULT_JOB_LOCK_TTL_S = 3600
+
+_RELEASE_LOCK_LUA = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+else
+    return 0
+end
+"""
+
+
+class PipelineIdempotencyGuard:
+    """Distributed idempotency lock backed by Redis with in-process fallback.
+
+    Prevents duplicate Celery task deliveries for the same ``job_id`` or
+    concurrent conflicting runs on the same ``(project_id, prompt_version)``
+    from corrupting shared timeline/render outputs.
+    """
+
+    _fallback_lock = threading.Lock()
+    _fallback_held: dict[str, str] = {}
+
+    def __init__(
+        self,
+        redis_url: str | None = None,
+        *,
+        namespace: str = "monta:lock",
+        ttl_seconds: int = DEFAULT_JOB_LOCK_TTL_S,
+        redis_client=None,
+    ):
+        self.redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        self.namespace = namespace.rstrip(":")
+        self.ttl_seconds = ttl_seconds
+        self._redis = redis_client
+        self._owns_client = redis_client is None
+        self._fallback_active = False
+
+    @property
+    def using_fallback(self) -> bool:
+        return self._fallback_active
+
+    def job_key(self, job_id: str) -> str:
+        return f"{self.namespace}:job:{job_id}"
+
+    def project_revision_key(self, project_id: str, prompt_version: int | str = "active") -> str:
+        return f"{self.namespace}:project:{project_id}:v{prompt_version}"
+
+    async def _get_redis(self):
+        if self._fallback_active:
+            return None
+        if self._redis is None:
+            try:
+                import redis.asyncio as aioredis
+            except ImportError:
+                self._fallback_active = True
+                return None
+            self._redis = aioredis.from_url(
+                self.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=1.0,
+                socket_timeout=2.0,
+            )
+            self._owns_client = True
+        return self._redis
+
+    async def acquire(self, key: str) -> str | None:
+        """Attempt to acquire ``key``. Returns an owner token if acquired, else ``None``."""
+        token = uuid.uuid4().hex
+        client = await self._get_redis()
+        if client is not None:
+            try:
+                acquired = await client.set(key, token, nx=True, ex=self.ttl_seconds)
+                return token if acquired else None
+            except Exception as exc:
+                logger.warning("Redis idempotency lock unavailable (%s); using in-process fallback", exc)
+                self._fallback_active = True
+        with self._fallback_lock:
+            if key in self._fallback_held:
+                return None
+            self._fallback_held[key] = token
+            return token
+
+    async def release(self, key: str, token: str | None) -> bool:
+        """Release ``key`` only if still owned by ``token``."""
+        if not token:
+            return False
+        client = await self._get_redis()
+        if client is not None:
+            try:
+                released = await client.eval(_RELEASE_LOCK_LUA, 1, key, token)
+                return bool(released)
+            except Exception as exc:
+                logger.warning("Redis lock release fallback (%s)", exc)
+                self._fallback_active = True
+        with self._fallback_lock:
+            if self._fallback_held.get(key) == token:
+                del self._fallback_held[key]
+                return True
+            return False
+
+    async def close(self) -> None:
+        if self._redis is not None and self._owns_client:
+            close_fn = getattr(self._redis, "aclose", None) or getattr(self._redis, "close", None)
+            if close_fn is not None:
+                res = close_fn()
+                if hasattr(res, "__await__"):
+                    await res
+            self._redis = None
 
 
 def _duration_limit_notice(requested_s: float | None, planned_s: float, rendered_s: float,
@@ -96,6 +207,29 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
     engine = create_async_engine(settings.DATABASE_URL, pool_pre_ping=True)
     session_maker = async_sessionmaker(engine, expire_on_commit=False)
 
+    idempotency_guard = PipelineIdempotencyGuard(redis_url=settings.REDIS_URL)
+    redis_checkpoints = CheckpointStore(redis_url=settings.REDIS_URL, namespace="monta:pipeline:checkpoints")
+    thread_id = f"{project_id}:{job_id}"
+    held_locks: list[tuple[str, str]] = []
+
+    async def _checkpoint_stage(stage_name: str, extra: dict | None = None) -> None:
+        payload = {
+            "project_id": project_id,
+            "job_id": job_id,
+            "stage": stage_name,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            **(extra or {}),
+        }
+        try:
+            await redis_checkpoints.save(
+                thread_id,
+                payload,
+                project_id=project_id,
+                step=stage_name,
+            )
+        except Exception as cp_err:
+            logger.warning("Redis checkpoint save failed for %s (%s): %s", thread_id, stage_name, cp_err)
+
     def publish(stage: Stage, message: str, **kw) -> None:
         publish_sync(settings.REDIS_URL, settings.PROGRESS_CHANNEL_PREFIX, settings.PROGRESS_HISTORY_KEY_PREFIX,
                      settings.PROGRESS_HISTORY_LENGTH,
@@ -103,6 +237,24 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                                    trace_id=trace_id, **kw))
 
     try:
+        job_lock_key = idempotency_guard.job_key(job_id)
+        job_lock_token = await idempotency_guard.acquire(job_lock_key)
+        if job_lock_token is None:
+            logger.info("Duplicate task delivery ignored (lock held)", extra={"project_id": project_id, "job_id": job_id})
+            return {
+                "project_id": project_id,
+                "job_id": job_id,
+                "status": "duplicate_ignored",
+                "detail": "duplicate task delivery ignored; job is already executing",
+            }
+        held_locks.append((job_lock_key, job_lock_token))
+
+        prior_redis_cp = await redis_checkpoints.load(thread_id)
+        resumed_from_stage = prior_redis_cp.get("step") if prior_redis_cp else None
+        if resumed_from_stage:
+            logger.info("Resuming pipeline from Redis checkpoint stage=%s", resumed_from_stage,
+                        extra={"project_id": project_id, "job_id": job_id})
+
         with new_trace(project_id=project_id), bind(task_id=job_id, agent="pipeline"):
             async with session_maker() as db:
                 project = await db.get(Project, project_id)
@@ -120,6 +272,36 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                     job.finished_at = datetime.now(timezone.utc)
                     await db.commit()
                     return {"project_id": project_id, "job_id": job_id, "status": "stale"}
+                active_prompt_version = int(job.prompt_version or project.prompt_version or 1)
+                rev_lock_key = idempotency_guard.project_revision_key(project_id, active_prompt_version)
+                rev_lock_token = await idempotency_guard.acquire(rev_lock_key)
+                if rev_lock_token is None:
+                    logger.info("Duplicate project revision ignored (lock held)",
+                                extra={"project_id": project_id, "job_id": job_id, "prompt_version": active_prompt_version})
+                    return {
+                        "project_id": project_id,
+                        "job_id": job_id,
+                        "status": "duplicate_ignored",
+                        "detail": f"another worker is already executing project {project_id} revision {active_prompt_version}",
+                    }
+                held_locks.append((rev_lock_key, rev_lock_token))
+                conflicting_running = (await db.execute(
+                    select(Job).where(
+                        Job.project_id == project_id,
+                        Job.id != job_id,
+                        Job.state == JobState.RUNNING.value,
+                        Job.prompt_version == active_prompt_version,
+                    ).limit(1)
+                )).scalar_one_or_none()
+                if conflicting_running is not None:
+                    logger.info("Duplicate active revision job detected in DB",
+                                extra={"project_id": project_id, "job_id": job_id, "active_job_id": conflicting_running.id})
+                    return {
+                        "project_id": project_id,
+                        "job_id": job_id,
+                        "status": "duplicate_ignored",
+                        "detail": f"active job {conflicting_running.id} already running for revision {active_prompt_version}",
+                    }
                 prior_judgement = project.story_judgement if isinstance(project.story_judgement, dict) else {}
                 prior_current_render_id = prior_judgement.get("current_render_id")
                 clips = list((await db.execute(
@@ -211,6 +393,14 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
             checkpoint = persistence.create(task_id=job_id, project_id=project_id)
             checkpoint.advance_to(TaskStage.ANALYZING)
             persistence.save(checkpoint)
+            await _checkpoint_stage(
+                TaskStage.ANALYZING.value,
+                {
+                    "prompt_version": prompt_version,
+                    "clip_count": len(sources),
+                    "resumed_from_stage": resumed_from_stage,
+                },
+            )
 
             publish(Stage.ANALYZING, f"Analyzing {len(sources)} clips", detail={"clips": len(sources)})
 
@@ -369,6 +559,19 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 # Advance task checkpoint to timeline generation
                 checkpoint.advance_to(TaskStage.TIMELINE_GENERATION)
                 persistence.save(checkpoint)
+                await _checkpoint_stage(
+                    TaskStage.STORY_DESIGN.value,
+                    {
+                        "prompt_version": prompt_version,
+                        "story_pattern": result.story.story_pattern,
+                        "cuts": len(result.story.timeline),
+                        "judge_score": judgement.overall_score,
+                    },
+                )
+                await _checkpoint_stage(
+                    TaskStage.TIMELINE_GENERATION.value,
+                    {"prompt_version": prompt_version, "story_pattern": result.story.story_pattern},
+                )
 
                 # --- Layer 8, 9 & 10: Timeline Building & Audio Studio ---
                 publish(Stage.TIMELINE_BUILDING, "Generating timeline and compiling execution plan")
@@ -688,6 +891,10 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 # --- Layer 13: Media Rendering ---
                 checkpoint.advance_to(TaskStage.RENDERING)
                 persistence.save(checkpoint)
+                await _checkpoint_stage(
+                    TaskStage.RENDERING.value,
+                    {"prompt_version": prompt_version, "duration_s": timeline_ir.duration_s},
+                )
                 publish(Stage.RENDERING, "Rendering final media output with FFmpeg")
                 
                 render_file = render_dir / f"final_{job_id}.mp4"
@@ -706,6 +913,10 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 if not render_result.success:
                     checkpoint.mark_failed(render_result.error_message or "Rendering failed")
                     persistence.save(checkpoint)
+                    await _checkpoint_stage(
+                        TaskStage.FAILED.value,
+                        {"error": render_result.error_message or "Rendering failed"},
+                    )
                     raise RuntimeError(f"Rendering failed: {render_result.error_message}")
 
                 if not render_result.validation_passed:
@@ -900,6 +1111,10 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 # --- Layer 6 & 13: Platform Export ---
                 checkpoint.advance_to(TaskStage.EXPORTING)
                 persistence.save(checkpoint)
+                await _checkpoint_stage(
+                    TaskStage.EXPORTING.value,
+                    {"prompt_version": prompt_version, "master_mp4": str(render_file)},
+                )
                 platform_export_path = None
                 target_platform = result.context_pack.platform.platform.value if result.context_pack.platform else "general"
                 if target_platform in ("tiktok", "instagram", "youtube_short", "twitter"):
@@ -940,6 +1155,15 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                     "critic_score": critic_verdict.get("overall_score") if critic_verdict else None,
                 })
                 persistence.save(checkpoint)
+                await _checkpoint_stage(
+                    TaskStage.COMPLETE.value,
+                    {
+                        "prompt_version": prompt_version,
+                        "master_mp4": str(render_file),
+                        "platform_export": platform_export_path,
+                        "critic_score": critic_verdict.get("overall_score") if critic_verdict else None,
+                    },
+                )
 
                 timeline_row.style_config = {
                     **(timeline_row.style_config or {}),
@@ -1132,6 +1356,13 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                     "judge_score": judgement.overall_score,
                     "critic_score": critic_verdict.get("overall_score") if critic_verdict else None}
     finally:
+        for lock_key, lock_token in reversed(held_locks):
+            try:
+                await idempotency_guard.release(lock_key, lock_token)
+            except Exception:
+                pass
+        await idempotency_guard.close()
+        await redis_checkpoints.close()
         await engine.dispose()
 
 
@@ -1370,12 +1601,37 @@ async def _mark_failed(project_id: str, job_id: str, message: str, trace_id: str
                 should_publish = True
             await db.commit()
     finally:
+        for lock_key, lock_token in reversed(held_locks):
+            try:
+                await idempotency_guard.release(lock_key, lock_token)
+            except Exception:
+                pass
+        await idempotency_guard.close()
+        await redis_checkpoints.close()
         await engine.dispose()
     if should_publish:
         publish_sync(settings.REDIS_URL, settings.PROGRESS_CHANNEL_PREFIX, settings.PROGRESS_HISTORY_KEY_PREFIX,
                      settings.PROGRESS_HISTORY_LENGTH,
                      ProgressEvent(project_id=project_id, stage=Stage.FAILED, message=message[:500], job_id=job_id,
                                    trace_id=trace_id))
+    redis_cp = CheckpointStore(redis_url=settings.REDIS_URL, namespace="monta:pipeline:checkpoints")
+    try:
+        await redis_cp.save(
+            f"{project_id}:{job_id}",
+            {
+                "project_id": project_id,
+                "job_id": job_id,
+                "stage": "failed",
+                "error": message[:1000],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+            project_id=project_id,
+            step="failed",
+        )
+    except Exception:
+        pass
+    finally:
+        await redis_cp.close()
 
 
 @app.task(bind=True, name="tasks.run_pipeline", max_retries=MAX_RETRIES, acks_late=True)
@@ -1410,10 +1666,16 @@ def _ensure_paths() -> None:
 
 @app.task(name="tasks.sweep_incoming")
 def sweep_incoming(older_than_s: int = 3600) -> dict:
-    """Periodic cleanup of upload temp files left by interrupted requests."""
+    """Periodic cleanup of upload temp files and expired renders left by interrupted requests."""
     _ensure_paths()
     from app.config import settings
     from services.media_gateway import LocalMediaStorage
+    from shared.storage_cleanup import StorageCleanupManager
 
     removed = LocalMediaStorage(settings.storage_root_path).sweep_incoming(older_than_s)
-    return {"removed": removed}
+    cleanup_mgr = StorageCleanupManager(
+        storage_root=str(settings.storage_root_path),
+        stale_upload_ttl_seconds=float(older_than_s),
+    )
+    report = cleanup_mgr.sweep_all()
+    return {"removed": removed, "reclaimed_bytes": report.reclaimed_bytes}
