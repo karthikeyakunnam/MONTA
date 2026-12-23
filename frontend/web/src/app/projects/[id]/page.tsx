@@ -14,12 +14,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import {
+  createDjRemix,
+  createMashup,
   deleteClip,
   deleteProject,
   cancelRevision,
   createRevision,
+  extendBeat,
   formatBytes,
   formatDuration,
+  generateVoiceover,
   getProject,
   getTimeline,
   mediaUrl,
@@ -28,6 +32,7 @@ import {
   retryRevision,
   saveManualDraft,
   startPipeline,
+  submitReviewFeedback,
   uploadLimits,
   type ProgressEvent,
   type EditOptions,
@@ -112,6 +117,24 @@ export default function ProjectPage() {
   const [manualSaveState, setManualSaveState] = useState<'saved' | 'unsaved' | 'saving'>('unsaved');
   const [compareVersionA, setCompareVersionA] = useState('');
   const [compareVersionB, setCompareVersionB] = useState('');
+  const [voiceoverText, setVoiceoverText] = useState('');
+  const [voiceoverVoice, setVoiceoverVoice] = useState('default');
+  const [audioMood, setAudioMood] = useState('cinematic');
+  const [audioDurationS, setAudioDurationS] = useState(30);
+  const [audioTrackUrl, setAudioTrackUrl] = useState('');
+  const [mashupSecondaryUrl, setMashupSecondaryUrl] = useState('');
+  const [audioBusy, setAudioBusy] = useState(false);
+  const [audioStatus, setAudioStatus] = useState<string | null>(null);
+  const [audioError, setAudioError] = useState<string | null>(null);
+  const [reviewNarrative, setReviewNarrative] = useState(7);
+  const [reviewPacing, setReviewPacing] = useState(7);
+  const [reviewShotRelevance, setReviewShotRelevance] = useState(7);
+  const [reviewAudioSync, setReviewAudioSync] = useState(7);
+  const [reviewOverall, setReviewOverall] = useState(7);
+  const [reviewNotes, setReviewNotes] = useState('');
+  const [reviewBusy, setReviewBusy] = useState(false);
+  const [reviewConfirmation, setReviewConfirmation] = useState<string | null>(null);
+  const [reviewError, setReviewError] = useState<string | null>(null);
   const revisionLock = useRef(false);
   const [revisionPrompt, setRevisionPrompt] = useState('');
   const [revisionPlatform, setRevisionPlatform] = useState('instagram');
@@ -424,6 +447,110 @@ export default function ProjectPage() {
       setBusy(false);
     }
   }, [projectId, router]);
+
+  const runAudioAction = async (
+    label: string,
+    fn: () => Promise<string>,
+  ) => {
+    setAudioBusy(true);
+    setAudioError(null);
+    setAudioStatus(null);
+    try {
+      const message = await fn();
+      setAudioStatus(`${label}: ${message}`);
+    } catch (error) {
+      const failure = toFailure(error, label);
+      setAudioError(failure.detail ?? failure.title);
+    } finally {
+      setAudioBusy(false);
+    }
+  };
+
+  const handleVoiceover = () => {
+    if (!voiceoverText.trim()) {
+      setAudioError('Enter narration text before generating a voiceover.');
+      return;
+    }
+    void runAudioAction('Voiceover', async () => {
+      const res = await generateVoiceover({
+        project_id: projectId,
+        text: voiceoverText.trim(),
+        voice: voiceoverVoice,
+      });
+      return res.audio_path ? `ready (${res.audio_path})` : res.status;
+    });
+  };
+
+  const handleDjRemix = () => {
+    void runAudioAction('DJ Remix', async () => {
+      const res = await createDjRemix({
+        project_id: projectId,
+        mood: audioMood,
+        duration_s: audioDurationS,
+        ...(audioTrackUrl.trim() ? { track_url: audioTrackUrl.trim() } : {}),
+      });
+      const bpmNote = res.target_bpm ? ` at ${res.target_bpm} BPM` : '';
+      return res.remixed_path ? `ready${bpmNote} (${res.remixed_path})` : `${res.status}${bpmNote}`;
+    });
+  };
+
+  const handleMashup = () => {
+    void runAudioAction('Mashup', async () => {
+      const res = await createMashup({
+        project_id: projectId,
+        mood: audioMood,
+        duration_s: audioDurationS,
+        ...(audioTrackUrl.trim() ? { track_url: audioTrackUrl.trim() } : {}),
+        ...(mashupSecondaryUrl.trim() ? { secondary_url: mashupSecondaryUrl.trim() } : {}),
+      });
+      return res.mashup_path ? `ready (${res.mashup_path})` : res.status;
+    });
+  };
+
+  const handleBeatExtend = () => {
+    void runAudioAction('Beat Extend', async () => {
+      const res = await extendBeat({
+        project_id: projectId,
+        duration_s: audioDurationS,
+        mood: audioMood,
+        ...(audioTrackUrl.trim() ? { track_url: audioTrackUrl.trim() } : {}),
+      });
+      const outPath = res.extended_path ?? res.track_path;
+      return outPath ? `extended to ${res.duration_s ?? audioDurationS}s (${outPath})` : res.status;
+    });
+  };
+
+  const submitHumanReview = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!project) return;
+    setReviewBusy(true);
+    setReviewError(null);
+    setReviewConfirmation(null);
+    try {
+      const editId = project.renders?.[0]?.id ?? project.jobs?.[0]?.id ?? `v${project.prompt_version}`;
+      const res = await submitReviewFeedback({
+        project_id: projectId,
+        edit_id: editId,
+        narrative_quality: reviewNarrative,
+        pacing: reviewPacing,
+        shot_relevance: reviewShotRelevance,
+        audio_sync: reviewAudioSync,
+        overall: reviewOverall,
+        notes: reviewNotes.trim() || undefined,
+        style: project.edit_options?.style_preset ?? project.edit_options?.color_grade ?? undefined,
+        prompt_summary: project.raw_prompt ?? undefined,
+        story_pattern: project.story_pattern,
+      });
+      setReviewConfirmation(
+        `Review recorded (${res.status}${res.timestamp ? ` · ${new Date(res.timestamp).toLocaleTimeString()}` : ''}).`,
+      );
+    } catch (error) {
+      const failure = toFailure(error, 'Submitting human quality review');
+      setReviewError(failure.detail ?? failure.title);
+    } finally {
+      setReviewBusy(false);
+    }
+  };
 
   if (!project) {
     return (
@@ -1326,6 +1453,191 @@ export default function ProjectPage() {
           <span>H.264 MP4 · {aspectResolution(editOptions.aspect_ratio ?? platformAspectRatio(project.target_platform))}</span>
         </div>
         <p className="hint" style={{ marginTop: 8 }}>Available export canvas presets: 1080 × 1920, 1920 × 1080, 1080 × 1080, and 1080 × 1350. Platform target and aspect are saved with each revision.</p>
+      </section>
+
+      <section className="section" aria-label="Audio Studio">
+        <details className="advanced-controls">
+          <summary>Audio Studio (Voiceover · Remix · Mashup · Beat Extend)</summary>
+          <div className="grid cols-2 advanced-grid" style={{ marginTop: 12 }}>
+            <label className="field">
+              <span>Voiceover narration</span>
+              <input
+                type="text"
+                placeholder="Enter narration script for voiceover"
+                value={voiceoverText}
+                onChange={(event) => setVoiceoverText(event.target.value)}
+                disabled={audioBusy}
+              />
+            </label>
+            <label className="field">
+              <span>Voice</span>
+              <select
+                value={voiceoverVoice}
+                onChange={(event) => setVoiceoverVoice(event.target.value)}
+                disabled={audioBusy}
+              >
+                <option value="default">Default</option>
+                <option value="alloy">Alloy</option>
+                <option value="echo">Echo</option>
+                <option value="nova">Nova</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Audio mood</span>
+              <select
+                value={audioMood}
+                onChange={(event) => setAudioMood(event.target.value)}
+                disabled={audioBusy}
+              >
+                <option value="cinematic">Cinematic</option>
+                <option value="hype">Hype</option>
+                <option value="ambient">Ambient</option>
+                <option value="intense">Intense</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>Target duration (seconds)</span>
+              <input
+                type="number"
+                min="5"
+                max="300"
+                step="1"
+                value={audioDurationS}
+                onChange={(event) => setAudioDurationS(Number(event.target.value) || 30)}
+                disabled={audioBusy}
+              />
+            </label>
+            <label className="field">
+              <span>Primary track path or URL (optional)</span>
+              <input
+                type="text"
+                placeholder="/path/to/track.wav"
+                value={audioTrackUrl}
+                onChange={(event) => setAudioTrackUrl(event.target.value)}
+                disabled={audioBusy}
+              />
+            </label>
+            <label className="field">
+              <span>Secondary mashup track (optional)</span>
+              <input
+                type="text"
+                placeholder="/path/to/second_track.wav"
+                value={mashupSecondaryUrl}
+                onChange={(event) => setMashupSecondaryUrl(event.target.value)}
+                disabled={audioBusy}
+              />
+            </label>
+          </div>
+          <div className="row" style={{ marginTop: 12, flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" className="btn secondary small" disabled={audioBusy} onClick={handleVoiceover}>
+              {audioBusy ? 'Working…' : 'Generate Voiceover'}
+            </button>
+            <button type="button" className="btn secondary small" disabled={audioBusy} onClick={handleDjRemix}>
+              Create DJ Remix
+            </button>
+            <button type="button" className="btn secondary small" disabled={audioBusy} onClick={handleMashup}>
+              Create Mashup
+            </button>
+            <button type="button" className="btn secondary small" disabled={audioBusy} onClick={handleBeatExtend}>
+              Extend Beat
+            </button>
+          </div>
+          {audioStatus && <p className="hint" role="status" style={{ marginTop: 10 }}>{audioStatus}</p>}
+          {audioError && <p className="muted" role="alert" style={{ marginTop: 10, color: 'var(--bad, #dc2626)' }}>{audioError}</p>}
+        </details>
+      </section>
+
+      <section className="section" aria-label="Human Quality Review">
+        <details className="advanced-controls">
+          <summary>Human Quality Review (1–10 Rubric)</summary>
+          <form onSubmit={(event) => void submitHumanReview(event)} style={{ marginTop: 12 }}>
+            <div className="grid cols-2 advanced-grid">
+              <label className="field range-field">
+                <span>Narrative quality <output>{reviewNarrative}/10</output></span>
+                <input
+                  aria-label="Narrative quality"
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value={reviewNarrative}
+                  onChange={(event) => setReviewNarrative(Number(event.target.value))}
+                  disabled={reviewBusy}
+                />
+              </label>
+              <label className="field range-field">
+                <span>Pacing <output>{reviewPacing}/10</output></span>
+                <input
+                  aria-label="Pacing"
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value={reviewPacing}
+                  onChange={(event) => setReviewPacing(Number(event.target.value))}
+                  disabled={reviewBusy}
+                />
+              </label>
+              <label className="field range-field">
+                <span>Shot relevance <output>{reviewShotRelevance}/10</output></span>
+                <input
+                  aria-label="Shot relevance"
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value={reviewShotRelevance}
+                  onChange={(event) => setReviewShotRelevance(Number(event.target.value))}
+                  disabled={reviewBusy}
+                />
+              </label>
+              <label className="field range-field">
+                <span>Audio sync <output>{reviewAudioSync}/10</output></span>
+                <input
+                  aria-label="Audio sync"
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value={reviewAudioSync}
+                  onChange={(event) => setReviewAudioSync(Number(event.target.value))}
+                  disabled={reviewBusy}
+                />
+              </label>
+              <label className="field range-field">
+                <span>Overall <output>{reviewOverall}/10</output></span>
+                <input
+                  aria-label="Overall"
+                  type="range"
+                  min="1"
+                  max="10"
+                  step="1"
+                  value={reviewOverall}
+                  onChange={(event) => setReviewOverall(Number(event.target.value))}
+                  disabled={reviewBusy}
+                />
+              </label>
+            </div>
+            <label className="field" style={{ marginTop: 10 }}>
+              <span>Review notes</span>
+              <textarea
+                aria-label="Review notes"
+                rows={3}
+                placeholder="Notes on story flow, pacing, shot selection, or audio sync…"
+                value={reviewNotes}
+                onChange={(event) => setReviewNotes(event.target.value)}
+                disabled={reviewBusy}
+              />
+            </label>
+            <div className="row" style={{ marginTop: 12, justifyContent: 'flex-end' }}>
+              <button type="submit" className="btn small" disabled={reviewBusy}>
+                {reviewBusy ? 'Submitting review…' : 'Submit review'}
+              </button>
+            </div>
+            {reviewConfirmation && <p className="hint" role="status" style={{ marginTop: 10 }}>{reviewConfirmation}</p>}
+            {reviewError && <p className="muted" role="alert" style={{ marginTop: 10, color: 'var(--bad, #dc2626)' }}>{reviewError}</p>}
+          </form>
+        </details>
       </section>
 
       {project.quota.length > 0 && (

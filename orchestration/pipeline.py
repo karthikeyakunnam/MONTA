@@ -85,6 +85,7 @@ class MontaPipeline:
         architect: StoryArchitect,
         validator: TimelineValidator,
         judge: StoryJudge | None = None,
+        decision_recorder: Any | None = None,
         max_concurrency: int = 8,
         probe_concurrency: int = 8,
         on_event: EventSink | None = None,
@@ -97,6 +98,7 @@ class MontaPipeline:
         self.architect = architect
         self.validator = validator
         self.judge = judge or HeuristicStoryJudge()
+        self.decision_recorder = decision_recorder
         self.require_local_ai = require_local_ai
         self._probe_sem = asyncio.Semaphore(probe_concurrency)
         planner = DirectorPlanner(vision_enabled=team.vision is not None, refiner_enabled=architect.refiner is not None,
@@ -228,7 +230,22 @@ class MontaPipeline:
 
     # ------------------------------------------------------------------ stages
 
-    async def interpret(self, prompt: str) -> IntentAnalysis:
+    async def record_intent_decisions(
+        self,
+        intent: IntentAnalysis,
+        *,
+        project_id: str | None = None,
+    ) -> dict[str, str]:
+        """Record intent decisions via DecisionRecorder when configured; never fails the run."""
+        if self.decision_recorder is None:
+            return {}
+        try:
+            return await self.decision_recorder.record_intent(intent, project_id=project_id)
+        except Exception as exc:
+            logger.warning("Failed to record intent decisions for calibration: %s", exc)
+            return {}
+
+    async def interpret(self, prompt: str, *, project_id: str | None = None) -> IntentAnalysis:
         intent = await self.intent_engine.analyze(prompt)
         if self.require_local_ai:
             failure = next((reason for reason in intent.degraded if reason.startswith("LLM extraction failed:")), None)
@@ -238,6 +255,7 @@ class MontaPipeline:
                 )
             if not any(extractor.startswith("llm:") for extractor in intent.extractors):
                 raise PipelineError("Configured local AI is required for this offline run but no LLM result was recorded")
+        await self.record_intent_decisions(intent, project_id=project_id)
         return intent
 
     async def probe(self, clips: Sequence[ClipSource]) -> tuple[list[TechnicalMetadata], list[ProbeFailure]]:
@@ -330,7 +348,7 @@ class MontaPipeline:
                    redesign_invalid_story: bool = False) -> PipelineResult:
         if not clips:
             raise PipelineError("at least one clip is required")
-        intent = await self._stage("interpret", self.interpret(prompt))
+        intent = await self._stage("interpret", self.interpret(prompt, project_id=project_id))
         if revision_base_intent is not None:
             intent = self.intent_engine.merge_revision(revision_base_intent, intent)
         intent = _apply_project_options(intent, target_platform, edit_options or {})
@@ -515,41 +533,16 @@ class MontaPipeline:
         pack: ContextPack,
         captions: list[dict] | None = None,
     ) -> dict[str, Any]:
-        """Multi-dimensional evaluation of the edit using CriticEvaluator."""
-        from orchestration.agents.critic.evaluator import CriticEvaluator
+        """Multi-dimensional evaluation of the edit using the shared Critic stage."""
+        from orchestration.stages import run_critic_stage
 
-        cuts_dicts = [
-            {
-                "index": i,
-                "clip_id": seg.clip_id,
-                "timeline_start_ms": seg.timeline_start_ms,
-                "timeline_end_ms": seg.timeline_end_ms,
-                "start": seg.timeline_start_ms / 1000.0,
-                "end": seg.timeline_end_ms / 1000.0,
-                "is_hero": seg.is_hero,
-                "color": seg.color.model_dump() if seg.color else None,
-            }
-            for i, seg in enumerate(timeline.video_segments)
-        ]
-        audio_dicts = [
-            {
-                "track_id": trk.track_id,
-                "volume": trk.volume,
-                "ducking": trk.ducking,
-                "loop": trk.loop,
-            }
-            for trk in timeline.audio_segments
-        ]
-        has_dialogue = any(seg.has_audio for seg in timeline.video_segments)
-        evaluator = CriticEvaluator()
-        return await evaluator.evaluate({
-            "timeline": cuts_dicts,
-            "audio_segments": audio_dicts,
-            "captions": captions or [],
-            "has_dialogue": has_dialogue,
-            "pace": story.pace.value.value if story.pace else "medium",
-            "story_plan": story.model_dump(mode="json"),
-        })
+        return await run_critic_stage(
+            timeline=timeline,
+            captions=captions or [],
+            intent=pack.intent,
+            story_plan=story,
+            pace=story.pace.value.value if story.pace else "medium",
+        )
 
     async def render_story(
         self,
@@ -637,6 +630,55 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def load_calibrator(path: str | Path | None = None):
+    """Load a fitted Calibrator from ``path`` or ``MONTA_CALIBRATION_PATH``.
+
+    Returns ``None`` cleanly when unset, missing, or unreadable/invalid so live
+    runs never crash on an absent calibration artifact.
+    """
+    raw_path = str(path) if path is not None else os.getenv("MONTA_CALIBRATION_PATH", "")
+    raw_path = raw_path.strip()
+    if not raw_path:
+        return None
+    cal_file = Path(raw_path)
+    if not cal_file.is_file():
+        logger.warning("MONTA_CALIBRATION_PATH %s does not exist; running uncalibrated", cal_file)
+        return None
+    try:
+        from shared.calibration import Calibrator
+
+        calibrator = Calibrator.load(cal_file)
+        logger.info("Loaded confidence calibrator from %s (%d maps)", cal_file, len(calibrator.maps))
+        return calibrator
+    except Exception as exc:
+        logger.warning("Failed to load calibrator from %s (%s); running uncalibrated", cal_file, exc)
+        return None
+
+
+def build_decision_recorder(store=None):
+    """Build a ``DecisionRecorder`` when enabled via explicit store or env config."""
+    from shared.calibration import DecisionRecorder, InMemoryCalibrationStore, SqlCalibrationStore
+
+    if store is not None:
+        return DecisionRecorder(store)
+
+    cal_dsn = os.getenv("MONTA_CALIBRATION_DSN", "").strip()
+    if cal_dsn:
+        try:
+            from sqlalchemy.ext.asyncio import create_async_engine
+
+            engine = create_async_engine(cal_dsn, pool_pre_ping=True)
+            return DecisionRecorder(SqlCalibrationStore(engine))
+        except Exception as exc:
+            logger.warning("Failed to initialize SQL calibration store (%s); decision recording disabled", exc)
+            return None
+
+    if _env_bool("MONTA_RECORD_DECISIONS", default=False):
+        return DecisionRecorder(InMemoryCalibrationStore())
+
+    return None
+
+
 def build_pipeline(
     *,
     providers: ProviderBundle | None = None,
@@ -644,6 +686,8 @@ def build_pipeline(
     preferences: PreferenceStore | None = None,
     library: PatternLibrary = DEFAULT_LIBRARY,
     on_event: EventSink | None = None,
+    calibrator=None,
+    decision_recorder=None,
 ) -> MontaPipeline:
     """Production wiring from environment variables (see docs/layers-3-7.md#configuration)."""
     providers = providers or build_providers()
@@ -668,12 +712,8 @@ def build_pipeline(
     if not roots:
         logger.warning("MONTA_MEDIA_ROOTS not set: media inputs are not confined to storage directories")
 
-    calibrator = None
-    cal_path = os.getenv("MONTA_CALIBRATION_PATH", "")
-    if cal_path:
-        from shared.calibration import Calibrator
-
-        calibrator = Calibrator.load(cal_path)
+    calibrator = calibrator if calibrator is not None else load_calibrator()
+    decision_recorder = decision_recorder if decision_recorder is not None else build_decision_recorder()
 
     vision_src = providers.vision_for_analysis
     vision = VisionAnalyzer(vision_src) if vision_src else None
@@ -800,6 +840,7 @@ def build_pipeline(
         architect=StoryArchitect(library=library, validator=validator, refiner=refiner),
         validator=validator,
         judge=judge,
+        decision_recorder=decision_recorder,
         max_concurrency=int(os.getenv("MONTA_MAX_PARALLEL_CLIPS", "8")),
         on_event=on_event,
         require_local_ai=providers.is_offline and providers.text is not None,

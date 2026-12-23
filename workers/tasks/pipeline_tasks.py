@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 
 from celery import Task
 
+from orchestration.stages import resolve_style_sync, run_critic_stage, run_style_stage
 from orchestration.state.checkpoints import CheckpointStore
 from workers.celery_app import app
 
@@ -477,6 +478,7 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 result = pipeline.manual_revision_from_cached(
                     cached_context, reuse_story, sources, target_platform, edit_options,
                 )
+                await pipeline.record_intent_decisions(result.intent, project_id=project_id)
             else:
                 result = await pipeline.run(project_id=project_id, user_id=user_id, prompt=prompt, clips=sources,
                                             target_platform=target_platform, edit_options=edit_options,
@@ -579,7 +581,11 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                 brief_constraints = _brief_render_constraints(
                     result.context_pack.intent.creative_brief, edit_options)
                 style_override = {**brief_constraints["style"], **style_override}
-                selected_music = _resolved_music_style(result.context_pack, style_override)
+                resolved_style = await run_style_stage(
+                    context_pack=result.context_pack,
+                    style_override=style_override,
+                )
+                selected_music = resolved_style.get("music")
                 segment_crops = await pipeline.detect_segment_crops(result.story, result.context_pack)
                 base_timeline = pipeline.generate_timeline_ir(result.story, result.context_pack,
                                                               style_override=style_override,
@@ -618,7 +624,13 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
 
                 try:
                     publish(Stage.TIMELINE_BUILDING, "Evaluating edit with Critic System")
-                    critic_verdict = await pipeline.evaluate_timeline(timeline_ir, active_story, result.context_pack)
+                    critic_verdict = await run_critic_stage(
+                        timeline=timeline_ir,
+                        intent=result.context_pack.intent,
+                        style_config=resolved_style,
+                        story_plan=active_story,
+                        retry_count=0,
+                    )
                     best_score = float(critic_verdict.get("overall_score", 0.0))
                     best_verdict = critic_verdict
                     logger.info("Critic score (attempt 0): %.2f (should_retry=%s)", best_score, critic_verdict.get("should_retry"))
@@ -672,7 +684,13 @@ async def _run(job_id: str, project_id: str, trace_id: str | None) -> dict:
                                 audio_segments=revised_audio if revised_audio else None,
                                 segment_crops=revised_crops,
                             )
-                            new_verdict = await pipeline.evaluate_timeline(revised_timeline, revised_story, result.context_pack)
+                            new_verdict = await run_critic_stage(
+                                timeline=revised_timeline,
+                                intent=result.context_pack.intent,
+                                style_config=resolved_style,
+                                story_plan=revised_story,
+                                retry_count=attempt,
+                            )
                             new_score = float(new_verdict.get("overall_score", 0.0))
                             logger.info("Critic revision attempt %d score: %.2f (vs previous best: %.2f)", attempt, new_score, best_score)
 
@@ -1445,9 +1463,7 @@ def _brief_render_constraints(brief, options: dict) -> dict:
 
 def _resolved_music_style(context_pack, style_override: dict) -> str | None:
     """Resolve the same preset and explicit overrides for soundtrack generation as video style."""
-    from services.style_engine.mapper import StyleMapper
-
-    return StyleMapper.resolve_style_for_pack(context_pack, style_override).get("music")
+    return resolve_style_sync(context_pack, style_override=style_override).get("music")
 
 
 def _frame_evidence_for_segment(intelligence, segment):

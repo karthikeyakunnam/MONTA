@@ -14,6 +14,157 @@ export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE ?? 'http://localhost:8000/api/v1';
 const USER_HEADER = 'X-MONTA-User';
 const USER_ID = process.env.NEXT_PUBLIC_MONTA_USER ?? 'local';
+const ACCESS_TOKEN_KEY = 'monta.access_token';
+const REFRESH_TOKEN_KEY = 'monta.refresh_token';
+
+export function getAccessToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(ACCESS_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function getRefreshToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(REFRESH_TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthTokens(accessToken: string, refreshToken?: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ACCESS_TOKEN_KEY, accessToken);
+    if (refreshToken !== undefined) {
+      if (refreshToken) {
+        window.localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      } else {
+        window.localStorage.removeItem(REFRESH_TOKEN_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage errors (e.g. private browsing / quota exceeded)
+  }
+}
+
+export function clearAuthTokens(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(ACCESS_TOKEN_KEY);
+    window.localStorage.removeItem(REFRESH_TOKEN_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export interface AuthTokenResponse {
+  access_token: string;
+  refresh_token: string;
+  token_type: string;
+  expires_in: number;
+  role: string;
+  scopes: string[];
+}
+
+export interface RevokeTokenResponse {
+  revoked: boolean;
+  revoked_jtis: string[];
+}
+
+export interface VoiceoverRequest {
+  project_id: string;
+  text: string;
+  voice?: string;
+  language?: string;
+}
+
+export interface VoiceoverResponse {
+  status: string;
+  text: string;
+  voice: string;
+  language: string;
+  audio_path: string;
+  download_url?: string;
+}
+
+export interface DjRemixRequest {
+  project_id: string;
+  prompt?: string;
+  mood?: string;
+  style?: string;
+  duration_s?: number;
+  track_url?: string;
+}
+
+export interface DjRemixResponse {
+  status: string;
+  project_id: string;
+  original_bpm?: number;
+  target_bpm?: number;
+  remixed_path?: string;
+  download_url?: string;
+}
+
+export interface MashupRequest {
+  project_id: string;
+  prompt?: string;
+  mood?: string;
+  style?: string;
+  duration_s?: number;
+  track_url?: string;
+  secondary_url?: string;
+}
+
+export interface MashupResponse {
+  status: string;
+  project_id: string;
+  mashup_path?: string;
+  download_url?: string;
+}
+
+export interface ExtendBeatRequest {
+  project_id: string;
+  duration_s: number;
+  track_url?: string;
+  mood?: string;
+  style?: string;
+  prompt?: string;
+}
+
+export interface ExtendBeatResponse {
+  status: string;
+  project_id: string;
+  duration_s?: number;
+  track_path?: string;
+  extended_path?: string;
+  download_url?: string;
+}
+
+export interface ReviewFeedbackRequest {
+  project_id: string;
+  edit_id: string;
+  narrative_quality: number;
+  pacing: number;
+  shot_relevance: number;
+  audio_sync: number;
+  overall: number;
+  notes?: string;
+  liked?: boolean;
+  tags?: string[];
+  style?: string;
+  prompt_summary?: string;
+  story_pattern?: string | null;
+}
+
+export interface ReviewFeedbackResponse {
+  status: string;
+  dedup_key?: string;
+  timestamp?: string;
+}
 
 export type ProjectStatus =
   | 'draft' | 'uploading' | 'queued' | 'analyzing' | 'story_building' | 'rendering' | 'complete' | 'failed';
@@ -323,17 +474,29 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+let refreshInFlight: Promise<AuthTokenResponse> | null = null;
+
+async function request<T>(path: string, init: RequestInit = {}, retried = false): Promise<T> {
+  const accessToken = getAccessToken();
+  const headers = new Headers({
+    Accept: 'application/json',
+    [USER_HEADER]: USER_ID,
+    ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+  });
+  if (accessToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${accessToken}`);
+  }
+  if (init.headers) {
+    new Headers(init.headers).forEach((value, key) => {
+      headers.set(key, value);
+    });
+  }
+
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...init,
-      headers: {
-        Accept: 'application/json',
-        [USER_HEADER]: USER_ID,
-        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        ...init.headers,
-      },
+      headers,
     });
   } catch (cause) {
     throw new ApiError(
@@ -342,6 +505,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       null,
       cause,
     );
+  }
+  if (res.status === 401 && !retried && !path.startsWith('/auth/') && getRefreshToken()) {
+    try {
+      await refreshAuthToken();
+      return request<T>(path, init, true);
+    } catch {
+      // Fall through to surface the original 401 error
+    }
   }
   const requestId = res.headers.get('X-Request-ID');
   if (res.status === 204) return undefined as T;
@@ -420,6 +591,125 @@ export const cancelRevision = (projectId: string, jobId: string) =>
   request<Job>(`/projects/${projectId}/jobs/${jobId}/cancel`, { method: 'POST' });
 export const projectEvents = (id: string) => request<ProgressEvent[]>(`/projects/${id}/events`);
 
+export async function issueAuthToken(userId: string, apiKey?: string): Promise<AuthTokenResponse> {
+  const headers: Record<string, string> = {};
+  if (apiKey) headers['X-API-Key'] = apiKey;
+  const tokens = await request<AuthTokenResponse>('/auth/token', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ user_id: userId, ...(apiKey ? { api_key: apiKey } : {}) }),
+  });
+  setAuthTokens(tokens.access_token, tokens.refresh_token);
+  return tokens;
+}
+
+export async function refreshAuthToken(): Promise<AuthTokenResponse> {
+  if (refreshInFlight) return refreshInFlight;
+  const refreshToken = getRefreshToken();
+  if (!refreshToken) {
+    throw new ApiError('No refresh token available.', 401);
+  }
+  refreshInFlight = request<AuthTokenResponse>('/auth/refresh', {
+    method: 'POST',
+    body: JSON.stringify({ refresh_token: refreshToken }),
+  })
+    .then((tokens) => {
+      setAuthTokens(tokens.access_token, tokens.refresh_token);
+      return tokens;
+    })
+    .catch((error) => {
+      clearAuthTokens();
+      throw error;
+    })
+    .finally(() => {
+      refreshInFlight = null;
+    });
+  return refreshInFlight;
+}
+
+export async function revokeAuthToken(): Promise<RevokeTokenResponse> {
+  const token = getAccessToken();
+  const refreshToken = getRefreshToken();
+  try {
+    return await request<RevokeTokenResponse>('/auth/revoke', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(token ? { token } : {}),
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
+      }),
+    });
+  } finally {
+    clearAuthTokens();
+  }
+}
+
+export const generateVoiceover = (body: VoiceoverRequest) =>
+  request<VoiceoverResponse>(`/audio/voiceover?project_id=${encodeURIComponent(body.project_id)}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      text: body.text,
+      voice: body.voice ?? 'default',
+      language: body.language ?? 'en',
+    }),
+  });
+
+export const createDjRemix = (body: DjRemixRequest) =>
+  request<DjRemixResponse>('/audio/remix', {
+    method: 'POST',
+    body: JSON.stringify({ ...body, action: 'remix' }),
+  });
+
+export const createMashup = (body: MashupRequest) => {
+  const query = body.secondary_url ? `?secondary_url=${encodeURIComponent(body.secondary_url)}` : '';
+  return request<MashupResponse>(`/audio/mashup${query}`, {
+    method: 'POST',
+    body: JSON.stringify({
+      project_id: body.project_id,
+      prompt: body.prompt,
+      mood: body.mood,
+      style: body.style,
+      duration_s: body.duration_s,
+      track_url: body.track_url,
+      action: 'mashup',
+    }),
+  });
+};
+
+export const extendBeat = (body: ExtendBeatRequest) =>
+  request<ExtendBeatResponse>('/audio/extend', {
+    method: 'POST',
+    body: JSON.stringify({ ...body, action: 'extend' }),
+  });
+
+export const submitReviewFeedback = (body: ReviewFeedbackRequest) =>
+  request<ReviewFeedbackResponse>('/feedback/', {
+    method: 'POST',
+    body: JSON.stringify({
+      project_id: body.project_id,
+      edit_id: body.edit_id,
+      liked: body.liked ?? body.overall >= 6,
+      rating: body.overall,
+      tags: body.tags ?? ['human_review'],
+      comment: [
+        `narrative_quality=${body.narrative_quality}/10`,
+        `pacing=${body.pacing}/10`,
+        `shot_relevance=${body.shot_relevance}/10`,
+        `audio_sync=${body.audio_sync}/10`,
+        `overall=${body.overall}/10`,
+        body.notes?.trim() ? `notes=${body.notes.trim()}` : null,
+      ].filter(Boolean).join('; '),
+      style: body.style ?? '',
+      prompt_summary: body.prompt_summary ?? '',
+      story_pattern: body.story_pattern ?? null,
+      narrative_quality: body.narrative_quality,
+      pacing: body.pacing,
+      shot_relevance: body.shot_relevance,
+      audio_sync: body.audio_sync,
+      overall: body.overall,
+      notes: body.notes ?? '',
+    }),
+  });
+
 /**
  * Upload one file with real progress. Resolves with the server's per-file verdict;
  * rejects with an `ApiError` only when the request itself failed, so the caller can
@@ -439,6 +729,10 @@ export function uploadFile(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `${API_BASE}/upload/${projectId}`);
     xhr.setRequestHeader(USER_HEADER, USER_ID);
+    const accessToken = getAccessToken();
+    if (accessToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${accessToken}`);
+    }
     xhr.responseType = 'text';
 
     xhr.upload.onprogress = (event) => {

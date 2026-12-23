@@ -19,7 +19,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { progressSocketUrl, type ProgressEvent, type Stage } from '@/lib/api';
+import { getAccessToken, progressSocketUrl, type ProgressEvent, type Stage } from '@/lib/api';
 
 const MAX_EVENTS = 200;
 const POLL_FALLBACK_MS = 4000;
@@ -68,7 +68,12 @@ export function useProgressSocket(projectId: string, onRefresh: () => void) {
       if (closedRef.current) return;
       let socket: WebSocket;
       try {
-        socket = new WebSocket(progressSocketUrl(projectId));
+        const wsUrl = new URL(progressSocketUrl(projectId));
+        const token = getAccessToken();
+        if (token) {
+          wsUrl.searchParams.set('token', token);
+        }
+        socket = new WebSocket(wsUrl.toString());
       } catch {
         startPolling();
         return;

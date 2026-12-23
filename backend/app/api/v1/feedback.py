@@ -39,6 +39,11 @@ class FeedbackSubmission(BaseModel):
     story_pattern: Optional[str] = None
     pace: Optional[str] = None
     emotion: Optional[str] = None
+    narrative_quality: Optional[float] = Field(None, ge=0.0, le=10.0)
+    pacing: Optional[float] = Field(None, ge=0.0, le=10.0)
+    shot_relevance: Optional[float] = Field(None, ge=0.0, le=10.0)
+    audio_sync: Optional[float] = Field(None, ge=0.0, le=10.0)
+    notes: Optional[str] = None
 
 
 @router.post("/")
@@ -48,14 +53,31 @@ async def submit_feedback(
 ):
     """Submit user feedback for an edit."""
     try:
+        rubric = {
+            k: v
+            for k, v in (
+                ("narrative_quality", body.narrative_quality),
+                ("pacing", body.pacing),
+                ("shot_relevance", body.shot_relevance),
+                ("audio_sync", body.audio_sync),
+            )
+            if v is not None
+        }
+        effective_rating = body.rating
+        if effective_rating == 0.0 and rubric:
+            effective_rating = round(sum(rubric.values()) / len(rubric), 2)
+
+        comment_parts = [p for p in (body.comment, body.notes) if p]
+        combined_comment = "\n".join(comment_parts)
+
         record = await _feedback_loop.process_feedback(
             user_id=user_id,
             project_id=body.project_id,
             edit_id=body.edit_id,
             liked=body.liked,
-            rating=body.rating,
+            rating=effective_rating,
             tags=body.tags,
-            comment=body.comment or "",
+            comment=combined_comment,
             model_used=body.model_used or "",
             style=body.style or "",
             prompt_summary=body.prompt_summary or "",
@@ -64,11 +86,16 @@ async def submit_feedback(
             pace=body.pace,
             emotion=body.emotion,
         )
-        return {
+        response = {
             "status": "recorded",
             "dedup_key": record.dedup_key,
             "timestamp": record.timestamp,
         }
+        if rubric:
+            response["rubric"] = rubric
+        if body.notes is not None:
+            response["notes"] = body.notes
+        return response
     except Exception as e:
         logger.error("Failed to process feedback: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
