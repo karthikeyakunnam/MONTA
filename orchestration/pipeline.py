@@ -678,7 +678,7 @@ def build_decision_recorder(store=None):
     cal_dsn = os.getenv("MONTA_CALIBRATION_DSN", "").strip()
     if cal_dsn:
         try:
-            from sqlalchemy.ext.asyncio import create_async_engine
+            from sqlalchemy.ext.asyncio import create_async_engine  # type: ignore[import-not-found]
 
             engine = create_async_engine(cal_dsn, pool_pre_ping=True)
             return DecisionRecorder(SqlCalibrationStore(engine))
@@ -707,7 +707,7 @@ def build_pipeline(
     dsn = os.getenv("MONTA_MEMORY_DSN", "")
     if memory is None or preferences is None:
         if dsn:
-            from sqlalchemy.ext.asyncio import create_async_engine
+            from sqlalchemy.ext.asyncio import create_async_engine  # type: ignore[import-not-found]
 
             engine = create_async_engine(dsn, pool_size=int(os.getenv("MONTA_MEMORY_POOL_SIZE", "10")), pool_pre_ping=True)
             memory = memory or SqlNarrativeStore(engine)
