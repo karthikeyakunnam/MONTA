@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from memory.narrative_memory import (
     InMemoryNarrativeStore,
@@ -588,7 +588,13 @@ def _apply_project_options(intent: IntentAnalysis, target_platform: str | None, 
         selected["target_platform"] = target_platform
     field_names = {"target_platform", "color_grade", "caption_style", "music_style", "target_duration_s", "pace"}
     payload = intent.model_dump(mode="python")
-    categories = {
+    categories: dict[
+        str,
+        Literal[
+            "visual", "narrative", "text", "color", "framing", "motion",
+            "transition", "audio", "duration", "aspect", "source",
+        ],
+    ] = {
         "target_platform": "aspect", "aspect_ratio": "aspect", "target_duration_s": "duration",
         "color_grade": "color", "brightness": "color", "contrast": "color",
         "saturation": "color", "gamma": "color", "shadow_coolness": "color",
@@ -613,8 +619,10 @@ def _apply_project_options(intent: IntentAnalysis, target_platform: str | None, 
         payload[name] = Explained(
             value=value,
             confidence=1.0,
+            raw_confidence=1.0,
+            is_default=False,
             reasoning="Selected explicitly in the project settings.",
-            evidence=(Evidence(source="project_settings", detail=f"{name}={value}"),),
+            evidence=(Evidence(source="project_settings", detail=f"{name}={value}", span=None),),
         ).model_dump(mode="python")
 
     overridden = set(selected) & field_names
