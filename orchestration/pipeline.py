@@ -129,11 +129,15 @@ class MontaPipeline:
         return intent
 
     async def _design_story(self, task: TaskSpec, ctx: ExecutionContext) -> StoryPlan:
+        beats_key = ""
         if ctx.pack.intent.creative_brief.scene_beats:
             # Older persisted analysis contains a clip-wide cut count but no cut
             # timestamps. Measure boundaries locally before accepting source
             # windows; retain the existing semantic observations and provenance.
             from orchestration.agents.intelligence.signals import SIGNAL_VERSION, compute_signals
+            beats_key = "|ordered-beats.v1:" + "|".join(
+                beat.description.casefold().strip()
+                for beat in ctx.pack.intent.creative_brief.scene_beats)
             analyzed = dict(ctx.pack.clip_intelligence)
             for meta in ctx.pack.video_metadata:
                 clip = analyzed.get(meta.clip_id)
@@ -152,9 +156,6 @@ class MontaPipeline:
             # worker restarts. Reuse only evidence for the same source/model,
             # analyzer version, and ordered requested beats.
             if self.team.cache:
-                beats_key = "|ordered-beats.v1:" + "|".join(
-                    beat.description.casefold().strip()
-                    for beat in ctx.pack.intent.creative_brief.scene_beats)
                 for meta in ctx.pack.video_metadata:
                     cached = await self.team.cache.get(
                         self.team.cache_key(meta, ordered_beats=True) + beats_key)
@@ -436,6 +437,9 @@ class MontaPipeline:
         The saved AI story supplies metadata and text requirements; user shots
         replace its cuts after Timeline IR construction and are validated there.
         """
+        ids = [clip.clip_id for clip in clips]
+        if len(set(ids)) != len(ids):
+            raise PipelineError("clip_ids must be unique")
         paths = {clip.clip_id: clip.path for clip in clips}
         if paths.keys() != {meta.clip_id for meta in cached.video_metadata}:
             raise PipelineError("manual edit source clips changed; analyze the project again")
@@ -468,7 +472,7 @@ class MontaPipeline:
         style_override: dict | None = None,
         audio_segments: Sequence[AudioSegmentIR] | None = None,
         segment_crops: dict[int, tuple[int, int, int, int]] | None = None,
-    ):
+    ) -> TimelineIR:
         """Translate a StoryPlan and reject invalid Timeline IR before rendering."""
         from services.timeline_generator.translator import StoryToTimelineTranslator
         from services.edit_executor.validator import EditPlanValidator
@@ -536,12 +540,13 @@ class MontaPipeline:
         """Multi-dimensional evaluation of the edit using the shared Critic stage."""
         from orchestration.stages import run_critic_stage
 
+        pace_val = getattr(story.pace.value, "value", str(story.pace.value)) if story.pace else "medium"
         return await run_critic_stage(
             timeline=timeline,
             captions=captions or [],
             intent=pack.intent,
             story_plan=story,
-            pace=story.pace.value.value if story.pace else "medium",
+            pace=pace_val,
         )
 
     async def render_story(
@@ -602,7 +607,7 @@ def _apply_project_options(intent: IntentAnalysis, target_platform: str | None, 
         if name in categories and raw_value is not None]
     payload["creative_brief"]["directives"] = tuple(prior_directives + explicit_directives)
     for name, raw_value in selected.items():
-        if name not in field_names or raw_value is None:
+        if name not in field_names or raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
             continue
         value = value_types[name](raw_value) if name in value_types else float(raw_value)
         payload[name] = Explained(
@@ -716,13 +721,14 @@ def build_pipeline(
     decision_recorder = decision_recorder if decision_recorder is not None else build_decision_recorder()
 
     vision_src = providers.vision_for_analysis
-    vision = VisionAnalyzer(vision_src) if vision_src else None
-    local_text_provider = None
+    vision: Any = VisionAnalyzer(vision_src) if vision_src else None
+    local_text_provider: Any = None
     local_vision_enabled = False
 
     # Auto-detect local vision when no cloud vision provider is configured
     if vision is None and _env_bool("MONTA_LOCAL_VISION", default=True):
         try:
+            import concurrent.futures
             from orchestration.agents.intelligence.local_vision import LocalVisionPipeline
             from shared.local_runtime.adapters.ollama import OllamaRuntime
             from shared.local_runtime.provider import LocalAIProvider
@@ -730,9 +736,9 @@ def build_pipeline(
             from shared.hardware.detector import HardwareDetector
 
             ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-            runtime = OllamaRuntime(base_url=ollama_url)
-            import asyncio
+
             async def discover_local_models():
+                runtime = OllamaRuntime(base_url=ollama_url)
                 try:
                     available = await runtime.is_available()
                     return available, await runtime.list_models() if available else []
@@ -751,13 +757,12 @@ def build_pipeline(
                 loop = None
             if loop and loop.is_running():
                 # Inside an already-running event loop (e.g. Celery worker)
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor() as pool:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
                     is_up, models = pool.submit(discover_in_private_loop).result(timeout=20)
             else:
                 is_up, models = discover_in_private_loop()
             if is_up:
-                installed_names = [m.name for m in models]
+                installed_names = [model.name for model in models]
                 hw = HardwareDetector.detect()
 
                 # Find a vision model
@@ -812,12 +817,12 @@ def build_pipeline(
         from evaluation.story_judge import CompositeStoryJudge, LLMStoryJudge
 
         forbidden = [refiner.model_id] if refiner else []
-        weight = float(os.getenv("MONTA_LLM_JUDGE_WEIGHT", "0.5"))
+        weight = max(0.0, min(1.0, float(os.getenv("MONTA_LLM_JUDGE_WEIGHT", "0.5"))))
         judge = CompositeStoryJudge([(HeuristicStoryJudge(), 1 - weight),
                                      (LLMStoryJudge(providers.judge, forbidden_model_ids=forbidden), weight)])
 
     experiment = None
-    control_share = float(os.getenv("MONTA_MEMORY_CONTROL_SHARE", "0"))
+    control_share = max(0.0, min(1.0, float(os.getenv("MONTA_MEMORY_CONTROL_SHARE", "0"))))
     if control_share > 0:
         from evaluation.memory_experiment import MemoryExperiment
 
