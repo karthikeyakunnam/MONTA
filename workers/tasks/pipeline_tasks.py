@@ -1617,13 +1617,6 @@ async def _mark_failed(project_id: str, job_id: str, message: str, trace_id: str
                 should_publish = True
             await db.commit()
     finally:
-        for lock_key, lock_token in reversed(held_locks):
-            try:
-                await idempotency_guard.release(lock_key, lock_token)
-            except Exception:
-                pass
-        await idempotency_guard.close()
-        await redis_checkpoints.close()
         await engine.dispose()
     if should_publish:
         publish_sync(settings.REDIS_URL, settings.PROGRESS_CHANNEL_PREFIX, settings.PROGRESS_HISTORY_KEY_PREFIX,

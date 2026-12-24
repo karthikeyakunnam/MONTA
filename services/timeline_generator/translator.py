@@ -6,6 +6,7 @@ into an executable, millisecond-accurate Timeline IR (Milestone 2).
 """
 
 import logging
+from collections.abc import Sequence
 from typing import Optional
 
 from shared.contracts.context import ContextPack
