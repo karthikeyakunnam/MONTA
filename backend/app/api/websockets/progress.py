@@ -53,7 +53,7 @@ async def _snapshot(project_id: str, user_id: str) -> dict:
         "clips": [
             {"clip_id": c.id, "filename": c.original_filename, "status": c.status,
              "duration_s": c.duration, "resolution": c.resolution,
-             "issues": c.rejection_issues if c.status == ClipStatus.REJECTED.value else None}
+             "issues": c.rejection_issues if str(c.status) == ClipStatus.REJECTED.value else None}
             for c in summary.clips
         ],
         "job": ({"job_id": summary.latest_job.id, "state": summary.latest_job.state,
@@ -197,8 +197,10 @@ async def _pump(websocket: WebSocket, bus, project_id: str) -> None:
                 payload = await asyncio.wait_for(queue.get(), PING_INTERVAL_S)
             except asyncio.TimeoutError:
                 await websocket.send_text(json.dumps({"type": "ping"}))
-                if sub.done() and sub.exception():
-                    raise sub.exception()
+                if sub.done():
+                    exc = sub.exception()
+                    if exc is not None:
+                        raise exc
                 continue
             await websocket.send_text(payload)
     finally:

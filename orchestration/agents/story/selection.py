@@ -16,6 +16,7 @@ and a target duration is fixed from intent → platform → available footage.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from shared.contracts.base import revalidate
 from shared.contracts.clip import ClipIntelligence
@@ -143,7 +144,7 @@ class AdaptedPattern:
         return next(a for a in self.acts if a.act_id == act_id)
 
 
-def _section_for(index: int, count: int) -> str:
+def _section_for(index: int, count: int) -> Literal["start", "middle", "end"]:
     if index == 0:
         return "start"
     if index == count - 1:
