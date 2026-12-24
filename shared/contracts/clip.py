@@ -162,7 +162,7 @@ class VisionObservation(BaseModel):
                 "professional": CameraType.CINEMA,
                 "cam": CameraType.UNKNOWN,
             }
-            if ct in CameraType:
+            if ct in CameraType._value2member_map_:
                 d["camera_type"] = CameraType(ct)
             elif ct in cam_map:
                 d["camera_type"] = cam_map[ct]
@@ -181,7 +181,7 @@ class VisionObservation(BaseModel):
                 "mid_shot": ShotType.MEDIUM,
                 "full_shot": ShotType.WIDE,
             }
-            if st in ShotType:
+            if st in ShotType._value2member_map_:
                 d["shot_type"] = ShotType(st)
             elif st in shot_map:
                 d["shot_type"] = shot_map[st]
@@ -201,7 +201,7 @@ class VisionObservation(BaseModel):
                 "melancholic": Emotion.NOSTALGIC,
                 "love": Emotion.ROMANTIC,
             }
-            if emo in Emotion:
+            if emo in Emotion._value2member_map_:
                 d["emotion"] = Emotion(emo)
             elif emo in emo_map:
                 d["emotion"] = emo_map[emo]
@@ -259,7 +259,7 @@ class VisionObservation(BaseModel):
                     continue
 
                 matched_role = None
-                if r_str in StoryRole:
+                if r_str in StoryRole._value2member_map_:
                     matched_role = StoryRole(r_str)
                 elif r_str in role_map:
                     matched_role = role_map[r_str]
