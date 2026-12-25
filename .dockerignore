@@ -1,0 +1,66 @@
+# Git & VCS
+.git/
+.gitignore
+.github/
+
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+!.env.production.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+htmlcov/
+.coverage
+coverage.xml
+
+# Node / Frontend
+frontend/
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+
+# Local media, weights, logs & databases
+storage/
+model_weights/
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+*.ggml
+*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+celerybeat-schedule
+celerybeat.pid
+
+# IDE & local tooling
+.vscode/
+.idea/
+.claude/
+.DS_Store
+pyrefly.toml
+test-results/
+playwright-report/
+benchmark_report.json
+research_notes/
+reports/
+docs/
+tests/

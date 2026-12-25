@@ -31,6 +31,7 @@ logger = logging.getLogger("monta.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.validate_production_config()
     configure_logging("DEBUG" if settings.DEBUG else "INFO")
     storage = get_storage()
     gateway = get_gateway()
@@ -63,12 +64,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_safe_cors_origins = [origin.strip() for origin in settings.CORS_ORIGINS if origin.strip() and origin.strip() != "*"]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.CORS_ORIGINS,
+    allow_origins=_safe_cors_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-MONTA-User", "X-Request-ID", "X-CSRF-Token"],
     expose_headers=["X-Request-ID"],
 )
 

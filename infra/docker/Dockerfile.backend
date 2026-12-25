@@ -1,10 +1,45 @@
-FROM python:3.11-slim
+# syntax=docker/dockerfile:1.7
+# MONTA — Canonical Production Backend Image (FastAPI + Alembic + FFprobe)
+
+FROM python:3.11-slim-bookworm AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app:/app/backend
+
 WORKDIR /app
-RUN apt-get update && apt-get install -y ffmpeg libgl1-mesa-glx && rm -rf /var/lib/apt/lists/*
-COPY backend/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+
+# Install minimal runtime packages: ffmpeg (provides ffprobe for Layer 2 validation) + curl for healthchecks
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Python dependencies first for layer caching
+COPY backend/requirements.txt ./backend/requirements.txt
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir -r backend/requirements.txt numpy pillow pyyaml
+
+# Copy only the application modules required by FastAPI and Alembic migrations
 COPY backend/ ./backend/
 COPY services/ ./services/
 COPY shared/ ./shared/
+COPY memory/ ./memory/
+COPY orchestration/ ./orchestration/
+COPY speech/ ./speech/
+
+# Create non-root runtime user and persistent storage mount points
+RUN groupadd --gid 10001 monta \
+    && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home monta \
+    && mkdir -p /app/storage/uploads /app/storage/renders /app/storage/.incoming /tmp/monta \
+    && chown -R monta:monta /app /tmp/monta
+
+USER monta
+
 EXPOSE 8000
-CMD ["uvicorn", "backend.app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8000/api/v1/health || exit 1
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*"]

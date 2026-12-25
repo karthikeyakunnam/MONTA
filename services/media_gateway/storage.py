@@ -21,6 +21,7 @@ import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol, runtime_checkable
 
 from services.media_gateway.config import DEFAULT_LIMITS, GatewayLimits
 from services.media_gateway.validation import (
@@ -156,3 +157,82 @@ class LocalMediaStorage:
                 child.unlink(missing_ok=True)
                 removed += 1
         return removed
+
+
+@runtime_checkable
+class MediaStorage(Protocol):
+    """Storage abstraction shared by LocalMediaStorage and future object-store backends (e.g. GCS)."""
+
+    def key_for(self, project_id: str, clip_id: str, extension: str) -> str: ...
+    def exists(self, key: str) -> bool: ...
+    def size_of(self, key: str) -> int: ...
+    async def save_stream(
+        self, project_id: str, clip_id: str, extension: str, chunks: AsyncIterator[bytes]
+    ) -> StoredFile: ...
+    def delete(self, key: str) -> bool: ...
+    def sweep_incoming(self, older_than_s: float = 3600) -> int: ...
+
+
+class GCSMediaStorage(LocalMediaStorage):
+    """GCS-ready storage adapter preserving local staging for FFmpeg while syncing objects to GCS.
+
+    Requires ``google-cloud-storage`` and ``GCS_MEDIA_BUCKET`` when ``STORAGE_BACKEND=gcs`` is enabled.
+    """
+
+    def __init__(
+        self,
+        root: str | Path,
+        bucket_name: str,
+        limits: GatewayLimits = DEFAULT_LIMITS,
+        prefix: str = "monta",
+    ):
+        super().__init__(root=root, limits=limits)
+        if not bucket_name.strip():
+            raise ValueError("GCSMediaStorage requires a non-empty bucket_name")
+        self.bucket_name = bucket_name.strip()
+        self.prefix = prefix.strip("/")
+
+    def _gcs_blob_name(self, key: str) -> str:
+        return f"{self.prefix}/{key}" if self.prefix else key
+
+    def _bucket(self):
+        try:
+            from google.cloud import storage as gcs  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "google-cloud-storage is required when STORAGE_BACKEND=gcs. "
+                "Install it or keep STORAGE_BACKEND=local."
+            ) from exc
+        return gcs.Client().bucket(self.bucket_name)
+
+    async def save_stream(
+        self, project_id: str, clip_id: str, extension: str, chunks: AsyncIterator[bytes]
+    ) -> StoredFile:
+        stored = await super().save_stream(project_id, clip_id, extension, chunks)
+        blob = self._bucket().blob(self._gcs_blob_name(stored.key))
+        await asyncio.to_thread(blob.upload_from_filename, str(stored.path))
+        return stored
+
+    def delete(self, key: str) -> bool:
+        removed = super().delete(key)
+        try:
+            self._bucket().blob(self._gcs_blob_name(key)).delete()
+        except Exception:
+            pass
+        return removed
+
+
+def create_storage_backend(
+    root: str | Path,
+    *,
+    backend: str = "local",
+    gcs_bucket: str = "",
+    limits: GatewayLimits = DEFAULT_LIMITS,
+) -> LocalMediaStorage:
+    """Factory returning LocalMediaStorage (default) or GCSMediaStorage when configured."""
+    kind = (backend or "local").strip().lower()
+    if kind == "local":
+        return LocalMediaStorage(root=root, limits=limits)
+    if kind == "gcs":
+        return GCSMediaStorage(root=root, bucket_name=gcs_bucket, limits=limits)
+    raise ValueError(f"Unsupported STORAGE_BACKEND: {backend!r} (expected 'local' or 'gcs')")

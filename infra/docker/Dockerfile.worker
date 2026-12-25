@@ -1,8 +1,36 @@
-FROM python:3.11-slim
+# syntax=docker/dockerfile:1.7
+# MONTA — Canonical Production Celery Worker Image (Pipeline + FFmpeg + Audio + AI Orchestration)
+
+FROM python:3.11-slim-bookworm AS base
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/app:/app/backend \
+    TMPDIR=/tmp/monta
+
 WORKDIR /app
-RUN apt-get update && apt-get install -y ffmpeg libgl1-mesa-glx && rm -rf /var/lib/apt/lists/*
-COPY workers/requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+
+# Install minimal media & offline TTS runtime dependencies (no unnecessary GUI/X11 packages)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    espeak-ng \
+    libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install full runtime Python dependencies for worker, orchestration, and backend ORM
+COPY backend/requirements.txt ./backend/requirements.txt
+COPY orchestration/requirements.txt ./orchestration/requirements.txt
+COPY workers/requirements.txt ./workers/requirements.txt
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir \
+        -r backend/requirements.txt \
+        -r orchestration/requirements.txt \
+        -r workers/requirements.txt \
+        pillow pyyaml
+
+# Copy application packages needed by the worker
+COPY backend/ ./backend/
 COPY workers/ ./workers/
 COPY orchestration/ ./orchestration/
 COPY services/ ./services/
@@ -11,4 +39,17 @@ COPY speech/ ./speech/
 COPY models/ ./models/
 COPY memory/ ./memory/
 COPY shared/ ./shared/
-CMD ["celery", "-A", "workers.celery_app", "worker", "--loglevel=info"]
+COPY evaluation/ ./evaluation/
+
+# Create non-root runtime user and storage/temp directories
+RUN groupadd --gid 10001 monta \
+    && useradd --uid 10001 --gid 10001 --shell /usr/sbin/nologin --create-home monta \
+    && mkdir -p /app/storage/uploads /app/storage/renders /app/storage/.incoming /app/storage/cache /tmp/monta \
+    && chown -R monta:monta /app /tmp/monta
+
+USER monta
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
+    CMD celery -A workers.celery_app inspect ping --timeout 5 || exit 1
+
+CMD ["celery", "-A", "workers.celery_app", "worker", "--loglevel=info", "--concurrency=2", "--max-tasks-per-child=50"]

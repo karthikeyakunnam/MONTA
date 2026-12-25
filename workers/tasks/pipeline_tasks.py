@@ -1645,16 +1645,18 @@ async def _mark_failed(project_id: str, job_id: str, message: str, trace_id: str
 
 @app.task(bind=True, name="tasks.run_pipeline", max_retries=MAX_RETRIES, acks_late=True)
 def run_pipeline(self: Task, job_id: str, project_id: str, trace_id: str | None = None) -> dict:
-    """Run Layers 3–7 for a project. Infrastructure errors retry; content errors fail fast."""
+    """Run Layers 3–7 for a project. Transient infra/AI outages retry; content errors fail fast."""
     _ensure_paths()
+    from shared.providers.errors import ProviderTimeoutError, ProviderUnavailableError
+
     try:
         return asyncio.run(_run(job_id, project_id, trace_id))
-    except (ConnectionError, OSError) as exc:      # broker, database socket, storage volume
-        logger.warning("pipeline infrastructure error", extra={"job_id": job_id, "error": str(exc)})
+    except (ConnectionError, OSError, ProviderUnavailableError, ProviderTimeoutError) as exc:
+        logger.warning("pipeline transient infra/AI error", extra={"job_id": job_id, "error": str(exc)})
         if self.request.retries >= MAX_RETRIES:
-            asyncio.run(_mark_failed(project_id, job_id, f"infrastructure error: {exc}", trace_id))
+            asyncio.run(_mark_failed(project_id, job_id, f"infrastructure/AI error after retries: {exc}", trace_id))
             raise
-        raise self.retry(exc=exc, countdown=RETRY_BACKOFF_S * (self.request.retries + 1))
+        raise self.retry(exc=exc, countdown=RETRY_BACKOFF_S * (2 ** self.request.retries))
     except Exception as exc:
         logger.exception("pipeline failed", extra={"job_id": job_id, "project_id": project_id})
         asyncio.run(_mark_failed(project_id, job_id, f"{type(exc).__name__}: {exc}", trace_id))

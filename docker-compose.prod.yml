@@ -1,0 +1,328 @@
+# ==============================================================================
+# MONTA — Production Docker Compose (GCE Ubuntu + Nginx + Tailscale Ollama)
+# ==============================================================================
+# Usage:
+#   1. Copy .env.production.example -> .env.production and populate secrets.
+#   2. Build immutable images:
+#        docker compose -f docker-compose.prod.yml --env-file .env.production build
+#   3. Run database migrations:
+#        docker compose -f docker-compose.prod.yml --env-file .env.production --profile migrate run --rm migrate
+#   4. Start core stack:
+#        docker compose -f docker-compose.prod.yml --env-file .env.production up -d
+#   5. Optional monitoring (bound to 127.0.0.1 only):
+#        docker compose -f docker-compose.prod.yml --env-file .env.production --profile monitoring up -d
+# ==============================================================================
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+  # --- PostgreSQL 16 (Internal Only) ---
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: monta-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-monta}
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER is required}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - monta_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+          cpus: "1.5"
+    logging: *default-logging
+
+  # --- Redis 7 (Internal Only, Password Protected) ---
+  redis:
+    image: redis:7.4.1-alpine
+    container_name: monta-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    volumes:
+      - redis_data:/data
+      - ./infra/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    networks:
+      - monta_internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${REDIS_PASSWORD}\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    logging: *default-logging
+
+  # --- Qdrant Vector Store (Internal Only) ---
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    container_name: monta-qdrant
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-}
+    volumes:
+      - qdrant_data:/qdrant/storage
+    networks:
+      - monta_internal
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "1.0"
+    logging: *default-logging
+
+  # --- One-Shot Database Migration Runner ---
+  migrate:
+    image: monta-backend:${MONTA_IMAGE_TAG:-prod}
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.backend
+    profiles: ["migrate"]
+    restart: "no"
+    env_file:
+      - .env.production
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-monta}
+    working_dir: /app/backend
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - monta_internal
+    logging: *default-logging
+
+  # --- FastAPI Backend (Internal Only; Exposed via Nginx) ---
+  backend:
+    image: monta-backend:${MONTA_IMAGE_TAG:-prod}
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.backend
+    container_name: monta-backend
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-monta}
+      MONTA_MEMORY_DSN: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-monta}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/2
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
+      STORAGE_ROOT: /app/storage
+      RENDER_DIR: /app/storage/renders
+      MEDIA_TMP_DIR: /tmp/monta
+      MONTA_MEDIA_ROOTS: /app/storage/uploads,/app/storage/renders
+    volumes:
+      - upload_storage:/app/storage/uploads
+      - render_storage:/app/storage/renders
+      - media_tmp:/tmp/monta
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    networks:
+      - monta_internal
+      - monta_edge
+    deploy:
+      resources:
+        limits:
+          memory: 2048M
+          cpus: "2.0"
+    logging: *default-logging
+
+  # --- Celery Worker (Internal + Outbound Tailscale to MacBook Ollama) ---
+  worker:
+    image: monta-worker:${MONTA_IMAGE_TAG:-prod}
+    build:
+      context: .
+      dockerfile: infra/docker/Dockerfile.worker
+    container_name: monta-worker
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      APP_ENV: production
+      DEBUG: "false"
+      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-monta}
+      MONTA_MEMORY_DSN: postgresql+asyncpg://${POSTGRES_USER:?POSTGRES_USER is required}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-monta}
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/2
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
+      STORAGE_ROOT: /app/storage
+      RENDER_DIR: /app/storage/renders
+      MEDIA_TMP_DIR: /tmp/monta
+      MONTA_MEDIA_ROOTS: /app/storage/uploads,/app/storage/renders
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:?OLLAMA_BASE_URL (Tailscale IP) is required}
+    volumes:
+      - upload_storage:/app/storage/uploads
+      - render_storage:/app/storage/renders
+      - media_tmp:/tmp/monta
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+    networks:
+      - monta_internal
+      - monta_edge
+    deploy:
+      resources:
+        limits:
+          memory: 4096M
+          cpus: "3.0"
+    logging: *default-logging
+
+  # --- Nginx Reverse Proxy (Only Public Entrypoint: Ports 80 & 443) ---
+  nginx:
+    image: nginx:1.27.3-alpine
+    container_name: monta-nginx
+    restart: unless-stopped
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?API_DOMAIN is required}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./infra/nginx/nginx.prod.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - certbot_conf:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - monta_edge
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/nginx-health | grep -q ok"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    logging: *default-logging
+
+  # --- Certbot (On-Demand TLS Issuance & Renewal) ---
+  certbot:
+    image: certbot/certbot:v2.11.0
+    profiles: ["certbot"]
+    volumes:
+      - certbot_conf:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+    networks:
+      - monta_edge
+
+  # --- Optional Monitoring (Localhost-Bound Only — Access via SSH Tunnel / Tailscale) ---
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: monta-prometheus
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./infra/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - monta_edge
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    logging: *default-logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: monta-grafana
+    profiles: ["monitoring"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?GRAFANA_ADMIN_USER is required}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: "http://127.0.0.1:3001"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - monta_edge
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+    logging: *default-logging
+
+networks:
+  monta_internal:
+    driver: bridge
+    internal: true
+  monta_edge:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  qdrant_data:
+  upload_storage:
+  render_storage:
+  media_tmp:
+  certbot_conf:
+  certbot_www:
+  prometheus_data:
+  grafana_data:

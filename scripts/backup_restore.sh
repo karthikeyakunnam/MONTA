@@ -18,6 +18,10 @@ else
   PGHOST="${PGHOST:-localhost}"
   PGPORT="${PGPORT:-5432}"
   PGUSER="${PGUSER:-monta_user}"
+  if [[ "${APP_ENV:-development}" == "production" && -z "${PGPASSWORD:-}" ]]; then
+    echo "ERROR: PGPASSWORD or DATABASE_URL must be set in production" >&2
+    exit 1
+  fi
   PGPASSWORD="${PGPASSWORD:-monta_pass}"
   PGDATABASE="${PGDATABASE:-monta}"
   export PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE
@@ -87,6 +91,31 @@ cmd_backup() {
   fi
 
   verify_backup "$output_file"
+
+  if [[ -n "${GCS_BACKUP_BUCKET:-}" ]]; then
+    local gcs_dest="gs://${GCS_BACKUP_BUCKET#gs://}/postgres/$(basename "$output_file")"
+    if command -v gcloud >/dev/null 2>&1; then
+      echo "Uploading verified backup to ${gcs_dest}..."
+      gcloud storage cp "$output_file" "$gcs_dest"
+    elif command -v gsutil >/dev/null 2>&1; then
+      echo "Uploading verified backup to ${gcs_dest}..."
+      gsutil cp "$output_file" "$gcs_dest"
+    else
+      echo "WARNING: GCS_BACKUP_BUCKET is set but neither gcloud nor gsutil is installed." >&2
+    fi
+  fi
+}
+
+cmd_backup_qdrant() {
+  local qdrant_url="${QDRANT_URL:-http://127.0.0.1:6333}"
+  local collection="${QDRANT_COLLECTION:-monta_memory}"
+  local headers=()
+  if [[ -n "${QDRANT_API_KEY:-}" ]]; then
+    headers+=(-H "api-key: ${QDRANT_API_KEY}")
+  fi
+  echo "Triggering Qdrant snapshot for collection '${collection}' at ${qdrant_url}..."
+  curl -fsS -X POST "${headers[@]}" "${qdrant_url}/collections/${collection}/snapshots"
+  echo ""
 }
 
 cmd_restore() {
@@ -131,6 +160,7 @@ Usage: $0 <command> [file]
 
 Commands:
   backup [output_file]   Dump the MONTA PostgreSQL database (.sql or .dump) and verify integrity.
+  backup-qdrant          Trigger a Qdrant collection snapshot via REST API.
   restore <input_file>   Verify and restore a MONTA PostgreSQL backup (.sql or .dump).
   verify <backup_file>   Verify a backup file is non-empty and structurally valid.
 EOF
@@ -142,6 +172,10 @@ main() {
     backup)
       shift
       cmd_backup "${1:-}"
+      ;;
+    backup-qdrant)
+      shift
+      cmd_backup_qdrant
       ;;
     restore)
       shift

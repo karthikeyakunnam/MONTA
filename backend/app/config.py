@@ -61,8 +61,11 @@ class Settings(BaseSettings):
     QDRANT_COLLECTION: str = "monta_memory"
 
     # Storage (Layer 2). STORAGE_ROOT holds uploads/ and .incoming/.
+    STORAGE_BACKEND: str = "local"
     STORAGE_ROOT: str = "./storage"
     RENDER_DIR: str = "./storage/renders"
+    MEDIA_TMP_DIR: str = "/tmp/monta"
+    GCS_MEDIA_BUCKET: str = ""
     MAX_UPLOAD_SIZE_MB: int = 500
     MAX_REQUEST_SIZE_MB: int = 4096
 
@@ -125,6 +128,22 @@ class Settings(BaseSettings):
         """Absolute render output directory, anchored the same way as the storage root."""
         path = Path(self.RENDER_DIR).expanduser()
         return path if path.is_absolute() else (REPO_ROOT / path).resolve()
+
+    def validate_production_config(self) -> None:
+        """Fail fast on insecure defaults when APP_ENV=production."""
+        if self.APP_ENV.strip().lower() != "production":
+            return
+        errors: list[str] = []
+        if self.SECRET_KEY == "change-me-in-production" or len(self.SECRET_KEY.strip()) < 32:
+            errors.append("SECRET_KEY must be a strong random value (>= 32 chars) in production")
+        if "monta_pass" in self.DATABASE_URL or "localhost" in self.DATABASE_URL:
+            errors.append("DATABASE_URL must not use default dev credentials or localhost in production")
+        if self.DEBUG:
+            errors.append("DEBUG must be false in production")
+        if any(origin.strip() == "*" for origin in self.CORS_ORIGINS):
+            errors.append("CORS_ORIGINS must not contain wildcard '*' when credentials are enabled")
+        if errors:
+            raise RuntimeError("Invalid production configuration: " + "; ".join(errors))
 
     model_config = {
         # Absolute, so the app loads the same configuration whether uvicorn was started from
